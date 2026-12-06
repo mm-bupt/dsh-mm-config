@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="36" height="36" viewBox="0 0 36 36">
+  <defs>
+    <linearGradient id="dmmc-cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f94d4"/>
+      <stop offset="1" stop-color="#247bbf"/>
+    </linearGradient>
+    <mask id="dmmc-gearhole">
+      <rect x="0" y="0" width="36" height="36" fill="#fff"/>
+      <circle cx="24.5" cy="24.5" r="2.6" fill="#000"/>
+    </mask>
+  </defs>
+  <path fill="url(#dmmc-cloud)" d="M10.2 22.4h13.6a4.6 4.6 0 0 0 .9-9.1 7.2 7.2 0 0 0-13.9-2.1 5.2 5.2 0 0 0-.6 11.2z"/>
+  <g mask="url(#dmmc-gearhole)">
+    <path fill="#1668a8" d="M24.5 16.8l1.2.9 1.4-.5 1.6 2.8-1.2 1 .1 1.5 1.3.8-1.5 2.9-1.5-.4-1.1 1 .2 1.5h-3.2l.2-1.5-1.1-1-1.5.4-1.5-2.9 1.3-.8.1-1.5-1.2-1 1.6-2.8 1.4.5z"/>
+    <circle cx="24.5" cy="24.5" r="5.6" fill="none" stroke="#1668a8" stroke-width="2.2"/>
+  </g>
+</svg>

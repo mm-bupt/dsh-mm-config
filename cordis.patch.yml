@@ -1,0 +1,11 @@
+# dsh-mm-config bundle patch: contributes the plugin row into the host
+# composition when this package is installed as a bundle.
+#
+# The plugin is HOST-PLANE: it owns local snapshots and a private git mirror
+# under $DSH_HOME/dsh-mm-config, serving its HTTP API over a webServer route.
+# Its client half registers one settings page (settings.section). It must
+# land in the host composition (this insert), never inside an agent preset.
+
+- insert:
+    - id: dsh-mm-config
+      name: 'dsh-mm-config'

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Config manager",
+    "description": "Back up, export, import and cloud-sync your DeepSeek Harness configuration. One-click local snapshots and zip export/import of config-class files (settings.yaml, per-profile plugin manifests and config, skills); cloud sync to a plain Git repo (URL + token) or a private GitHub/Gitee repository you pick after OAuth sign-in (OAuth app client_id/secret are yours, stored in the host credential vault; only private repos are accepted). Restores and imports always take a safety snapshot first and require a restart to take effect. Find it in Settings → Config manager. Turning the plugin off stops sync; local snapshots under ~/.dsh/dsh-mm-config are kept.",
+    "detail": "docs/DETAIL.md"
+  }
+}

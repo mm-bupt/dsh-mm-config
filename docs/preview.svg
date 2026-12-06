@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="300" viewBox="0 0 640 300">
+  <defs>
+    <linearGradient id="dmmc-p-cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3f94d4"/>
+      <stop offset="1" stop-color="#247bbf"/>
+    </linearGradient>
+  </defs>
+  <!-- left: config documents -->
+  <g>
+    <rect x="72" y="96" width="96" height="120" rx="10" fill="#7f8aa0"/>
+    <rect x="88" y="72" width="96" height="120" rx="10" fill="#a7b0c2"/>
+    <rect x="102" y="96" width="68" height="8" rx="4" fill="#e8ecf4"/>
+    <rect x="102" y="114" width="52" height="8" rx="4" fill="#d3d9e6"/>
+    <rect x="102" y="132" width="60" height="8" rx="4" fill="#e8ecf4"/>
+    <rect x="102" y="150" width="40" height="8" rx="4" fill="#d3d9e6"/>
+  </g>
+  <!-- arrow: local to cloud -->
+  <g fill="none" stroke="#5aa9e6" stroke-width="6" stroke-linecap="round">
+    <path d="M216 128 H 300"/>
+    <path d="M288 116 l16 12 -16 12" fill="none"/>
+  </g>
+  <!-- center: cloud -->
+  <path fill="url(#dmmc-p-cloud)" d="M332 168h128a34 34 0 0 0 7-67 52 52 0 0 0-101-15 38 38 0 0 0-34 82z"/>
+  <!-- arrow: cloud to providers -->
+  <g fill="none" stroke="#5aa9e6" stroke-width="6" stroke-linecap="round">
+    <path d="M492 128 H 552"/>
+    <path d="M540 116 l16 12 -16 12" fill="none"/>
+  </g>
+  <!-- right: two provider nodes -->
+  <circle cx="586" cy="104" r="26" fill="#4c566a"/>
+  <circle cx="586" cy="172" r="26" fill="#b04a3a"/>
+  <circle cx="586" cy="104" r="10" fill="#e8ecf4"/>
+  <circle cx="586" cy="172" r="10" fill="#f3e3df"/>
+  <!-- bottom: circular sync arrows -->
+  <g fill="none" stroke="#3f8f5f" stroke-width="6" stroke-linecap="round">
+    <path d="M300 236 a40 40 0 0 1 74-14"/>
+    <path d="M374 210 l2 14 -14 -2" fill="none"/>
+    <path d="M380 248 a40 40 0 0 1-74 14"/>
+    <path d="M306 274 l-2-14 14 2" fill="none"/>
+  </g>
+</svg>
