@@ -6,8 +6,10 @@
  *    GIT_ASKPASS 环境变量注入（askpass 脚本从 DSH_MMC_TOKEN / DSH_MMC_USER 读）。
  *  - Windows 下给 git 子进程注入 MSYS_NO_PATHCONV=1 / MSYS2_ARG_CONV_EXCL='*'
  *    （仅子进程，不写全局环境）。
- *  - 仓库布局：backup/<instanceId>/files/<相对 .dsh 路径> + manifest.json；
- *    各机各写各的目录，互不覆盖。
+ *  - 仓库布局：场景分支的 config/ 目录就是这份配置本身（config/<相对 .dsh 路径> +
+ *    config/manifest.json），多台设备同步同一份；仓库里的其它内容不受影响。
+ *  - 应用场景 ↔ 分支：默认场景 main ↔ main，其它场景 ↔ release/<场景名>
+ *    （映射规则见 scenario.js；本模块只做通用 git 操作）。
  */
 
 'use strict'
@@ -99,7 +101,7 @@ function hostOf(url) {
   } catch { return '' }
 }
 
-/** 解析仓库 URL → { kind, host, owner, repo }；kind: github | gitee | generic。 */
+/** 解析仓库 URL → { kind, host, owner, repo }；kind: github | generic。 */
 function parseRepoUrl(url) {
   const raw = String(url || '').trim()
   if (!raw) return null
@@ -111,14 +113,12 @@ function parseRepoUrl(url) {
   } catch { return null }
   const m = pathname.match(/^\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/)
   if (!m) return null
-  const kind = /(^|\.)github\.com$/.test(host) ? 'github' : /(^|\.)gitee\.com$/.test(host) ? 'gitee' : 'generic'
+  const kind = /(^|\.)github\.com$/.test(host) ? 'github' : 'generic'
   return { kind, host, owner: m[1], repo: m[2] }
 }
 
-function httpsCloneUrl(kind, fullName) {
-  const host = kind === 'github' ? 'github.com' : kind === 'gitee' ? 'gitee.com' : null
-  if (!host) return null
-  return `https://${host}/${fullName}.git`
+function githubHttpsCloneUrl(fullName) {
+  return `https://github.com/${fullName}.git`
 }
 
 // ── 仓库操作 ───────────────────────────────────────────────────────────────
@@ -185,33 +185,17 @@ async function fetchAndReset({ binary, dir, branch, authEnv }) {
   await gitExec(binary, ['clean', '-fd'], dir)
 }
 
-/** 镜像里 backup/ 下的实例清单（含 manifest 摘要）。 */
-async function listInstances(dir) {
-  const root = join(dir, 'backup')
-  let entries = []
-  try { entries = await fsP.readdir(root, { withFileTypes: true }) } catch { return [] }
-  const out = []
-  for (const ent of entries) {
-    if (!ent.isDirectory()) continue
-    let manifest = null
-    try { manifest = JSON.parse(await fsP.readFile(join(root, ent.name, 'manifest.json'), 'utf8')) } catch { /* 无 manifest */ }
-    out.push({
-      instanceId: ent.name,
-      updatedAt: manifest && manifest.createdAt || null,
-      fileCount: manifest && Array.isArray(manifest.files) ? manifest.files.length : 0,
-      host: manifest && manifest.host || null,
-      includeCredentials: !!(manifest && manifest.includeCredentials),
-    })
-  }
-  out.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
-  return out
-}
+/** 镜像仓库里同步配置的根目录：config/<相对 .dsh 路径> + config/manifest.json。 */
+function configRoot(dir) { return join(dir, 'config') }
 
-/** 读取镜像中某实例的文件集 → [{path, abs, size, sha1}]（从工作树读，不写本地）。 */
-async function readInstanceFiles(dir, instanceId) {
-  const safe = String(instanceId || '').replace(/[^a-zA-Z0-9_-]/g, '')
-  if (!safe) throw new Error('实例 ID 非法')
-  const root = join(dir, 'backup', safe, 'files')
+const MANIFEST_NAME = 'manifest.json'
+
+/**
+ * 读取镜像仓库 config/ 下的同步文件集 → [{path, abs, size, sha1, data?}]（从工作树读，不写本地）。
+ * 排除 config/manifest.json；withData=false 时不读内容（只用于删除对比）。
+ */
+async function readConfigFiles(dir, { withData = true } = {}) {
+  const root = configRoot(dir)
   const out = []
   const walk = async (abs, rel, depth) => {
     if (depth > 8) return
@@ -222,6 +206,12 @@ async function readInstanceFiles(dir, instanceId) {
       const childRel = rel ? rel + '/' + ent.name : ent.name
       if (ent.isDirectory()) await walk(childAbs, childRel, depth + 1)
       else if (ent.isFile()) {
+        if (!rel && ent.name === MANIFEST_NAME) continue
+        if (!withData) {
+          const st = await fsP.stat(childAbs).catch(() => null)
+          if (st) out.push({ path: childRel, abs: childAbs, size: st.size })
+          continue
+        }
         const data = await fsP.readFile(childAbs)
         out.push({ path: childRel, abs: childAbs, data, size: data.length, sha1: sha1(data) })
       }
@@ -238,6 +228,45 @@ async function testRemote({ binary, url, authEnv }) {
   return out.split('\n').filter(Boolean).length
 }
 
+/** 列出远端全部分支名（ls-remote --heads；不需要本地镜像存在）。 */
+async function remoteBranches({ binary, url, authEnv }) {
+  const out = await gitExec(binary, ['ls-remote', '--heads', url], undefined, authEnv, 60000)
+  const names = []
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^[0-9a-f]{40,}\s+refs\/heads\/(.+)$/)
+    if (m && m[1]) names.push(m[1])
+  }
+  names.sort()
+  return names
+}
+
+/** 本地镜像是否有提交（空仓库 clone 后 HEAD 无法解析）。 */
+async function hasHead(binary, dir) {
+  try { await gitExec(binary, ['rev-parse', '--verify', 'HEAD'], dir, undefined, 15000); return true } catch { return false }
+}
+
+/**
+ * 基于源分支创建新分支并推送（用于新建场景：默认继承当前场景的配置）。
+ *  - 源分支远端存在：以 origin/<from> 为起点；否则以当前 HEAD 为起点（远端还没有该分支 / 空仓库）。
+ *  - 空仓库（本地无提交）无法推送空分支，返回 empty:true，等首次 push 时自然创建。
+ * @returns {{pushed: boolean, empty: boolean, fromRemote: boolean}}
+ */
+async function createBranchFrom({ binary, dir, from, to, authEnv }) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(String(to || '')) || to.includes('..')) throw new Error(`分支名非法：${to}`)
+  let fromRemote = true
+  try { await gitExec(binary, ['fetch', 'origin', from], dir, authEnv) } catch { fromRemote = false }
+  if (fromRemote) await gitExec(binary, [...IDENTITY, 'checkout', '-B', to, `origin/${from}`], dir)
+  else await gitExec(binary, [...IDENTITY, 'checkout', '-B', to], dir)
+  if (!(await hasHead(binary, dir))) return { pushed: false, empty: true, fromRemote: false }
+  try {
+    await gitExec(binary, ['push', '-u', 'origin', to], dir, authEnv)
+  } catch (e) {
+    // 远端已存在同名分支（并发/别处已建）：不覆盖，直接报错交由上层处理
+    throw new Error(`推送新分支失败：${e && e.message || e}`)
+  }
+  return { pushed: true, empty: false, fromRemote }
+}
+
 module.exports = {
   ASKPASS_SH,
   askpassPath,
@@ -249,12 +278,15 @@ module.exports = {
   gitUsernameForUrl,
   hostOf,
   parseRepoUrl,
-  httpsCloneUrl,
+  githubHttpsCloneUrl,
   isGitRepo,
+  hasHead,
   ensureRepo,
   commitAndPush,
   fetchAndReset,
-  listInstances,
-  readInstanceFiles,
+  configRoot,
+  readConfigFiles,
   testRemote,
+  remoteBranches,
+  createBranchFrom,
 }

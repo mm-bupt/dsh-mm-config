@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "配置管理",
-    "description": "备份、导出、导入并云同步你的 DeepSeek Harness 配置。一键本地快照与 zip 导出/导入，范围是配置类文件（settings.yaml、各 profile 的插件清单与配置、skills 等）；云同步支持普通 Git 仓库（URL + token），或 GitHub / Gitee OAuth 登录后选择仓库（OAuth 应用的 client_id/secret 由你自己注册并保存在宿主凭据库；只允许私有仓库）。恢复/导入前一律自动拍安全快照，重启后生效。入口：设置 → 配置管理。停用插件只停止同步，~/.dsh/dsh-mm-config 下的本地快照会保留。",
+    "description": "备份、导出、导入并云同步你的 DeepSeek Harness 配置。一键本地快照与 zip 导出/导入，范围是配置类文件（settings.yaml、各 profile 的插件清单与配置、skills 等）。云同步推荐 GitHub：点「登录 GitHub」用设备码授权（基于插件内置的 OAuth App，无需自建应用），登录后按引导选择仓库（默认 dsh-mm-config-repo，不存在可一键创建，默认私有；公开仓库会提醒信息泄露风险）与应用场景（场景 ↔ 分支 main / release/<场景名>，默认 main，可随时切换或新建；切换前若本地配置未同步，需先同步或放弃）。也支持普通 Git 仓库 URL。恢复/导入前一律自动拍安全快照，重启后生效。入口：设置 → 配置管理。停用插件只停止同步，~/.dsh/dsh-mm-config 下的本地快照会保留。",
     "detail": "docs/DETAIL.zh.md"
   }
 }
