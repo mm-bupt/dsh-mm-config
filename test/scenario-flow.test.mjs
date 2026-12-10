@@ -27,14 +27,20 @@ function put(root, rel, content) {
   writeFileSync(abs, content)
 }
 
-function makeCreds() {
+function makeCreds(payload) {
   const store = new Map()
   // 键必须是宿主规范的 "<scope>/<id>"（见 src/index.js credentialKey）
-  store.set(plugin.__internals.credentialKey('github-token'), { kind: 'grant', payload: { accessToken: 'fake', scope: 'repo', user: { login: 'octocat', name: 'Octocat', avatar: '' }, obtainedAt: Date.now() } })
+  store.set(plugin.__internals.credentialKey('github-token'), { kind: 'grant', payload: payload || { accessToken: 'fake', scope: 'repo', user: { login: 'octocat', name: 'Octocat', avatar: '' }, obtainedAt: Date.now() } })
+  // 与 dsh-credentials-local 的契约一致：进程内串行；mutate 返回 undefined = 不改并返回当前记录
+  let chain = Promise.resolve()
   return {
     store,
     readRecord: async (k) => store.get(k),
-    modifyRecord: async (k, fn) => { const next = await fn(store.get(k)); if (next == null) store.delete(k); else store.set(k, next); return next },
+    modifyRecord: (k, fn) => {
+      const run = chain.then(async () => { const next = await fn(store.get(k)); if (next !== undefined) store.set(k, next); return store.get(k) })
+      chain = run.catch(() => {})
+      return run
+    },
     deleteRecord: async (k) => { store.delete(k) },
   }
 }

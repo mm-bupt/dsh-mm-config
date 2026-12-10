@@ -79,6 +79,8 @@ function expand(node) {
     try { inner = node.type({ ...(node.props || {}), children: node.kids }) } finally { current = saved }
     return { type: node.type.name, props: node.props, kids: [expand(inner)] }
   }
+  // hidden 的元素不可见：内容按「未渲染」处理（收起的配置区仍挂载，但不该出现在可见文本里）
+  if (node.props && node.props.hidden === true) return { type: node.type, props: node.props, kids: [] }
   return { type: node.type, props: node.props || {}, kids: (node.kids || []).map((k) => expand(k)) }
 }
 
@@ -189,12 +191,18 @@ test('SyncCard：标题行只展示当前模式徽标 + 状态 + 按钮 + 图形
   for (const k of [ZH.modeOff, ZH.modeUrl, ZH.syncMode]) assert.ok(!text.includes(k), `标题行不应出现选择器项「${k}」`)
   assert.ok(!json(treeA).includes('dmmc-seg'), '标题行不应有分段开关')
   assert.ok(a.buttons.some((b) => b.length === 1 && b[0] === '▸'), '配置开关应为纯图标按钮')
+  // 收起 = 隐藏而非卸载：配置区节点仍挂载（子组件状态保留，展开时不会再触发读取），只是 hidden
+  const cfgA = findNodes(treeA, (n) => n.type === 'div' && n.props.className === 'dmmc-cfg')
+  assert.equal(cfgA.length, 1, '收起时配置区节点仍应挂载')
+  assert.equal(cfgA[0].props.hidden, true)
+  assert.deepEqual(cfgA[0].kids, [], '收起时不应有可见内容')
   assert.ok(text.includes(ZH.stLoading), '就绪时应显示状态徽标')
   const treeB = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true })
   const b = assertClean(treeB, 'config open')
   const textB = b.texts.join(' ')
   for (const k of [ZH.syncMode, ZH.modeOff, ZH.modeGithub, ZH.modeUrl, ZH.account, ZH.repo, ZH.scenario]) assert.ok(textB.includes(k), `配置区应含「${k}」`)
   assert.ok(json(treeB).includes('dmmc-seg'), '模式选择应在配置区')
+  assert.notEqual(findNodes(treeB, (n) => n.type === 'div' && n.props.className === 'dmmc-cfg')[0].props.hidden, true, '展开时不应带 hidden')
   // 未登录（已选仓库）→ 自动展开（open 初值 false 但 effect 置 true；此处直接验证未就绪时标题行徽标）
   const noAuth = status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } })
   const c = assertClean(render('SyncCard', { ...base, status: noAuth, eff: noAuth.settings }, { 'SyncCard:0': true }), 'not authorized')
@@ -213,11 +221,15 @@ test('SyncCard：标题行只展示当前模式徽标 + 状态 + 按钮 + 图形
   assertClean(render('SyncCard', { ...base, status: u, eff: u.settings }, { 'SyncCard:0': true }), 'url mode config')
 })
 
-test('GithubLogin：未配置 / 空闲 / 设备码等待（转圈）/ 出错 / 已登录', () => {
-  // hooks: 0 showApp, 1 clientId, 2 copied
+test('GithubLogin：账号行只放登录状态——仅完全没配 Client ID 时出现填写入口；空闲 / 设备码等待（转圈）/ 出错 / 已登录；不含 OAuth 高级设置、来源提示与退出登录', () => {
+  // hooks: 0 clientId, 1 copied
   const idle = status({ github: { ...status().github, appConfigured: false, authorized: false, flow: { phase: 'idle' } } })
   const a = assertClean(render('GithubLogin', { ...base, status: idle, eff: idle.settings }), 'login idle')
-  assert.ok(a.texts.join(' ').includes(ZH.appMissing))
+  const idleText = a.texts.join(' ')
+  assert.ok(idleText.includes(ZH.appMissing) && idleText.includes(ZH.clientId) && idleText.includes(ZH.saveApp), '没有 Client ID 时给出填写入口，否则无处可登')
+  const idleOk = status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } })
+  const a2 = assertClean(render('GithubLogin', { ...base, status: idleOk, eff: idleOk.settings }), 'login idle configured')
+  assert.ok(a2.texts.join(' ').includes(ZH.oauthScopeNote) && !a2.texts.join(' ').includes(ZH.clientId), '内置 Client ID 可用时不出现 OAuth 配置')
   const pending = status({ github: { ...status().github, authorized: false, flow: { phase: 'pending', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device', expiresAt: Date.now() + 600000 } } })
   const treeB = render('GithubLogin', { ...base, status: pending, eff: pending.settings })
   const b = assertClean(treeB, 'login pending')
@@ -225,38 +237,83 @@ test('GithubLogin：未配置 / 空闲 / 设备码等待（转圈）/ 出错 / �
   const err = status({ github: { ...status().github, authorized: false, flow: { phase: 'error', error: 'Device Flow must be explicitly enabled' } } })
   assert.ok(assertClean(render('GithubLogin', { ...base, status: err, eff: err.settings }), 'login error').texts.join(' ').includes('Device Flow must be explicitly enabled'))
   const d = assertClean(render('GithubLogin', { ...base, status: status(), eff: status().settings }), 'login authorized')
-  assert.ok(d.texts.join(' ').includes('The Octocat') && d.texts.join(' ').includes(ZH.logout))
+  const dText = d.texts.join(' ')
+  assert.ok(dText.includes('The Octocat'), '已登录应显示账号')
+  assert.equal(d.buttons.length, 0, '账号行（已登录）不放任何按钮')
+  for (const k of [ZH.logout, ZH.appMissing]) assert.ok(!dText.includes(k), `账号行不应出现「${k}」`)
+  // 有刷新令牌 → 显示「令牌自动续期」徽标（悬停说明）；旧版不过期令牌不显示
+  const renew = status({ github: { ...status().github, refreshable: true, tokenExpiresAt: Date.now() + 28800e3 } })
+  const treeE = render('GithubLogin', { ...base, status: renew, eff: renew.settings })
+  const e = assertClean(treeE, 'login auto-renew')
+  assert.ok(e.texts.join(' ').includes(ZH.tokenAutoRenew), '应显示自动续期徽标')
+  assert.ok(json(treeE).includes(ZH.tokenAutoRenewHint), '徽标悬停应说明续期机制')
+  assert.ok(!d.texts.join(' ').includes(ZH.tokenAutoRenew), '没有刷新令牌时不应显示自动续期徽标')
 })
 
-test('RepoRow：下拉含默认仓库（缺失时标注）与「＋ 新建其它仓库」；选中缺失仓库 → 新建面板；公开创建警告；已有仓库 → 使用', () => {
-  // hooks: 0 repos, 1 pick, 2 newName, 3 newOwner, 4 isPrivate
+test('GithubConfig：退出登录在整个 GitHub 配置区的最底部（仅已登录时出现一次）；不出现 OAuth 配置', () => {
+  // 嵌套 hooks：RepoRow:0 repos；ScenarioSection:0 list
   const s = status()
+  const tree = assertClean(render('GithubConfig', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': [], 'ScenarioSection:0': [] }), 'config authorized')
+  const text = tree.texts.join(' ')
+  for (const k of ['The Octocat', ZH.repo, ZH.scenario]) assert.ok(text.includes(k), `应包含「${k}」`)
+  assert.deepEqual(tree.buttons[tree.buttons.length - 1], [ZH.logout], '最后一个按钮应是退出登录（在仓库 / 场景之后）')
+  assert.equal(tree.buttons.filter((b) => b.join(' ') === ZH.logout).length, 1, '退出登录只出现一次')
+  assert.ok(!text.includes(ZH.appMissing) && !text.includes(ZH.clientId), '内置 Client ID 可用时不出现 OAuth 配置')
+  const out = status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } })
+  const t2 = assertClean(render('GithubConfig', { ...base, status: out, eff: out.settings }), 'config signed out')
+  assert.ok(!t2.texts.includes(ZH.logout) && !t2.buttons.some((b) => b.includes(ZH.logout)), '未登录时没有退出登录')
+  assert.ok(t2.texts.join(' ').includes(ZH.stepLogin), '未选仓库时显示步骤引导')
+})
+
+test('RepoRow：可输入筛选的组合框——输入即过滤、列表末项恒为「＋ 新建」；不存在的名字可直接新建；已有仓库 → 使用', () => {
+  // hooks: 0 repos, 1 pick, 2 isPrivate, 3 reposMeta, 4 reposRefreshing, 5 listOpen, 6 inputRef
+  const s = status()
+  const free = settings({ repoFullName: '' })
   const treeL = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': null })
   assertClean(treeL, 'loading')
   assert.ok(json(treeL).includes('dmmc-spin'), '加载中应转圈')
-  const list = [repo(), repo({ fullName: 'octocat/public', name: 'public', private: false })]
-  const hasDefault = assertClean(render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/dsh-mm-config-repo' }), 'has default')
-  const sel = hasDefault.selects[0]
-  assert.ok(sel.values.includes('octocat/dsh-mm-config-repo') && sel.values.includes('__new__') && sel.values.includes('octocat/public'))
-  assert.equal(sel.values.filter((v) => v === 'octocat/dsh-mm-config-repo').length, 1, '默认仓库存在时不重复列出')
-  assert.equal(sel.value, 'octocat/dsh-mm-config-repo')
-  // 账号下没有默认仓库 → 选项标注“不存在，可新建”，选中即出现新建面板
-  const noDefault = assertClean(render('RepoRow', { ...base, status: s, eff: settings({ repoFullName: '' }) }, { 'RepoRow:0': [repo({ fullName: 'octocat/other', name: 'other' })], 'RepoRow:1': 'octocat/dsh-mm-config-repo' }), 'missing default')
-  assert.ok(noDefault.texts.join(' ').includes(ZH.repoMissingHint.split('{name}')[0]))
+
+  const list = [repo(), repo({ fullName: 'octocat/public', name: 'public', private: false }), repo({ fullName: 'octocat/notes', name: 'notes' })]
+  // 输入框文字 = 当前仓库；列表展开时显示全部（带私有 / 公开徽标），末项是「新建其它仓库…」（名字已存在，不提供同名新建）
+  const open = assertClean(render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:3': true }), 'list open')
+  const openText = open.texts.join(' ')
+  for (const k of ['octocat/dsh-mm-config-repo', 'octocat/public', 'octocat/notes', ZH.privateBadge, ZH.publicBadge, `＋ ${ZH.repoNewOther}`]) assert.ok(openText.includes(k), `应包含「${k}」`)
+  assert.ok(!openText.includes(ZH.createAs.split('{name}')[0]), '名字已存在时末项不是同名新建')
+  const openJson = json(render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:3': true }))
+  assert.ok(openJson.includes('"role":"listbox"') && openJson.includes('"aria-expanded":true'))
+  assert.ok(open.buttons.some((b) => b.includes(ZH.useRepo)), '已有仓库应有「使用该仓库」（当前已配置 → 禁用）')
+  assert.ok(openJson.includes('"disabled":true'), '当前同步仓库的「使用该仓库」应禁用')
+  assert.ok(openText.includes(ZH.repoCount.replace('{n}', '3')))
+
+  // 输入即筛选（不区分大小写、子串）：'CAT/PU' → 只剩 octocat/public，状态显示 n / total
+  const filtered = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'CAT/PU', 'RepoRow:3': true }), 'filtered')
+  const fText = filtered.texts.join(' ')
+  assert.ok(fText.includes('octocat/public') && !fText.includes('octocat/notes'), '应按输入过滤')
+  assert.ok(fText.includes(ZH.repoCountFiltered.replace('{n}', '1').replace('{total}', '3')), fText)
+  assert.ok(fText.includes(`＋ ${ZH.createAs.replace('{name}', 'CAT/PU')}`), '筛选后末项是「新建「输入的名字」」')
+  assert.ok(!fText.includes(ZH.createRepoBtn), '输入过程中（列表展开）不显示新建面板')
+
+  // 账号下没有默认仓库 → 列表收起后出现新建面板（默认私有）
+  const noDefault = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': [repo({ fullName: 'octocat/other', name: 'other' })], 'RepoRow:1': 'octocat/dsh-mm-config-repo' }), 'no default')
+  const ndText = noDefault.texts.join(' ')
+  assert.ok(ndText.includes(ZH.repoMissingHint.split('{name}')[0]) && ndText.includes('octocat/dsh-mm-config-repo'))
   assert.ok(noDefault.buttons.some((b) => b.includes(ZH.createRepoBtn)))
+  // 只打名字 → 落在登录用户名下
+  const bare = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': [repo()], 'RepoRow:1': 'my-config' }), 'bare name')
+  assert.ok(bare.texts.join(' ').includes('octocat/my-config'), '只打名字时应建在登录用户名下')
   // 公开创建 → 强提醒
-  const pub = assertClean(render('RepoRow', { ...base, status: s, eff: settings({ repoFullName: '' }) }, { 'RepoRow:0': [], 'RepoRow:1': 'octocat/dsh-mm-config-repo', 'RepoRow:4': false }), 'public create')
+  const pub = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': [], 'RepoRow:1': 'octocat/dsh-mm-config-repo', 'RepoRow:2': false }), 'public create')
   assert.ok(pub.texts.join(' ').includes(ZH.createPublicWarn))
-  // ＋ 新建其它仓库 → 名称输入 + 所有者
-  const other = assertClean(render('RepoRow', { ...base, status: s, eff: settings({ repoFullName: '' }) }, { 'RepoRow:0': [repo()], 'RepoRow:1': '__new__', 'RepoRow:2': 'my-config' }), 'new other')
-  assert.ok(other.texts.join(' ').includes(ZH.repoOwner))
-  // 已有仓库 → 徽标 + 使用按钮（当前仓库时禁用）
-  const use = assertClean(render('RepoRow', { ...base, status: s, eff: settings({ repoFullName: '' }) }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' }), 'use public')
+  // 已有仓库 → 徽标 + 可用的「使用该仓库」
+  const use = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' }), 'use public')
   assert.ok(use.texts.join(' ').includes(ZH.publicBadge) && use.buttons.some((b) => b.includes(ZH.useRepo)))
+  assert.ok(!json(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' })).match(/"disabled":true[^}]*}|"className":"dmmc-btn dmmc-btn-primary"[^}]*"disabled":true/), '未配置时「使用该仓库」应可用')
+  // 列表默认收起
+  assert.ok(!json(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' })).includes('"role":"listbox"'), '未聚焦时列表应收起')
 })
 
 test('ScenarioSection：列表末尾「＋ 新建场景」按钮；点击后展开表单（继承自默认当前）；闸门；预览（有/无备份、放弃）', () => {
-  // hooks: 0 list, 1 listSeq, 2 creating, 3 pick, 4 preview, 5 discard, 6 gate, 7 pendingAction, 8 newName, 9 from
+  // hooks: 0 list, 1 creating, 2 pick, 3 preview, 4 discard, 5 gate, 6 pendingAction, 7 newName, 8 from
   const s = status()
   const list = [
     { name: 'main', branch: 'main', current: true, hasRemote: true },
@@ -267,19 +324,19 @@ test('ScenarioSection：列表末尾「＋ 新建场景」按钮；点击后展�
   assert.ok(text.includes('release/work') && text.includes(ZH.noRemote) && text.includes(ZH.currentBadge))
   assert.ok(a.buttons.some((b) => b.includes(ZH.newScenarioBtn)), '列表末尾应有“＋ 新建场景”按钮')
   assert.ok(!text.includes(ZH.inheritFrom), '未点击新建时不应展开表单')
-  const b = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:2': true }), 'creating')
+  const b = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:1': true }), 'creating')
   assert.ok(b.texts.join(' ').includes(ZH.inheritFrom) && b.texts.join(' ').includes(ZH.scenarioInheritHint.split('：')[0]))
   const fromSel = b.selects.find((x) => x.values.includes('main') && x.values.includes('work'))
   assert.equal(fromSel.value, 'main', '继承自默认当前场景')
   const sync = { synced: false, neverPushed: false, added: ['a'], removed: [], changed: ['b'], localCount: 2, remoteCount: 1 }
-  const g = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:6': { sync } }), 'gate')
+  const g = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:5': { sync } }), 'gate')
   assert.ok(g.texts.join(' ').includes(ZH.unsyncedTitle) && g.buttons.some((x) => x.includes(ZH.gateSync)))
   const preview = { scenario: 'work', branch: 'release/work', same: false, unsynced: { ...sync, synced: true }, hasTarget: true, hasBackup: true, total: 2, plan: [{ path: 'settings.yaml', action: 'overwrite', size: 1, warn: null }] }
-  const p = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:4': preview }), 'preview')
+  const p = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': preview }), 'preview')
   assert.ok(p.texts.join(' ').includes(ZH.confirmSwitch) && p.texts.join(' ').includes(ZH.applyFromScenario.split('{s}')[0]))
-  const nb = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:4': { ...preview, hasBackup: false, plan: null, total: 0 } }), 'preview no backup')
+  const nb = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': { ...preview, hasBackup: false, plan: null, total: 0 } }), 'preview no backup')
   assert.ok(nb.texts.join(' ').includes(ZH.targetNoBackup))
-  assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:4': preview, 'ScenarioSection:5': true }), 'preview discard')
+  assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': preview, 'ScenarioSection:4': true }), 'preview discard')
   const e = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': { error: 'boom' } }), 'list error')
   assert.ok(e.texts.join(' ').includes('boom'))
 })
@@ -290,4 +347,116 @@ test('其余卡片：URL 模式 / 备份 / 导入 / 范围', () => {
   assertClean(render('BackupCard', base, { 'BackupCard:0': [{ name: 'a.zip', size: 10, createdAt: null }] }), 'BackupCard')
   assertClean(render('ImportCard', base, { 'ImportCard:1': { buf: new ArrayBuffer(1), manifest: { includeCredentials: true, createdAt: null }, plan: [{ path: 'x', action: 'new', size: 1 }], name: 'a.zip' } }), 'ImportCard')
   assertClean(render('ScopeCard', { ...base, eff: status().settings }, { 'ScopeCard:0': true, 'ScopeCard:3': { total: 1, bytes: 1, files: [{ path: 'x', size: 1 }], skipped: [] } }), 'ScopeCard')
+})
+
+test('RefreshPolicy：行式布局——下拉手动 / 自动刷新（默认自动）；自动时跟「30 分钟刷新」输入框，框内 ⊗ 恢复默认；手动时没有输入框', () => {
+  // hooks: 0 mins
+  const treeOn = render('RefreshPolicy', { ...base, eff: status().settings })
+  const on = assertClean(treeOn, 'refresh auto')
+  const onText = on.texts.join(' ')
+  for (const k of [ZH.refreshPolicy, ZH.refreshManual, ZH.refreshAuto, ZH.refreshEveryMinutes]) assert.ok(onText.includes(k), `应包含「${k}」`)
+  assert.equal(on.selects.length, 1)
+  assert.deepEqual(on.selects[0], { value: 'auto', values: ['manual', 'auto'] })
+  assert.ok(json(treeOn).includes('"value":"30"'), '间隔输入框默认 30')
+  const reset = JSON.parse(JSON.stringify(treeOn, (k, v) => (typeof v === 'function' ? undefined : v)))
+  const resetBtn = findNodes(reset, (n) => n.type === 'button' && n.props.className === 'dmmc-input-reset')
+  assert.equal(resetBtn.length, 1, '输入框内应有一个恢复默认按钮')
+  assert.equal(resetBtn[0].props.disabled, true, '已是默认值时 ⊗ 置灰')
+  assert.equal(resetBtn[0].props.title, ZH.resetDefault.replace('{n}', '30'))
+  const custom = status({ settings: settings({ autoRefresh: true, refreshIntervalMin: 45 }) })
+  const tree45 = render('RefreshPolicy', { ...base, eff: custom.settings })
+  assertClean(tree45, 'refresh 45')
+  assert.ok(json(tree45).includes('"value":"45"'), '显示已保存的间隔')
+  const r45 = findNodes(JSON.parse(JSON.stringify(tree45, (k, v) => (typeof v === 'function' ? undefined : v))), (n) => n.type === 'button' && n.props.className === 'dmmc-input-reset')
+  assert.equal(r45[0].props.disabled, false, '非默认值时 ⊗ 可点')
+  const off = status({ settings: settings({ autoRefresh: false, refreshIntervalMin: 10 }) })
+  const treeOff = render('RefreshPolicy', { ...base, eff: off.settings })
+  const o = assertClean(treeOff, 'refresh manual')
+  assert.equal(o.selects[0].value, 'manual')
+  assert.ok(!json(treeOff).includes('dmmc-inputwrap'), '手动刷新时不显示间隔输入框')
+  assert.ok(!o.texts.join(' ').includes(ZH.refreshEveryMinutes))
+  // 配置区展开时该行出现在模式配置之后
+  const cfgTree = render('SyncCard', { ...base, status: status(), eff: status().settings }, { 'SyncCard:0': true, 'RepoRow:0': [], 'ScenarioSection:0': [] })
+  const cfg = assertClean(cfgTree, 'sync config with refresh policy')
+  assert.ok(cfg.texts.includes(ZH.refreshPolicy), '配置区应包含刷新配置行')
+})
+
+/** 深度优先收集满足谓词的节点。 */
+function findNodes(tree, pred, acc = []) {
+  if (!tree || typeof tree !== 'object') return acc
+  if (Array.isArray(tree)) { for (const n of tree) findNodes(n, pred, acc); return acc }
+  if (pred(tree)) acc.push(tree)
+  for (const k of tree.kids || []) findNodes(k, pred, acc)
+  return acc
+}
+
+test('⟳ 刷新按钮悬停显示上次刷新时间；刷新失败时说明显示的是更早的结果', () => {
+  const s = status()
+  const at = Date.now() - 60000
+  const time = new Date(at).toLocaleString()
+  const ok = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: true, scenario: 'main', added: [], changed: [], removed: [], cachedAt: at } })
+  assertClean(ok, 'sync cached')
+  assert.ok(json(ok).includes(ZH.lastRefresh.replace('{time}', time)), '标题行 ⟳ 悬停应有上次刷新时间')
+  assert.ok(json(ok).includes(ZH.recheck), '悬停仍提示这是重新检查')
+  assert.ok(!json(ok).includes('dmmc-note'), '刷新成功时不显示失败提示')
+  const bad = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: false, neverPushed: false, scenario: 'main', added: ['a'], changed: [], removed: [], cachedAt: at, refreshError: 'boom' } })
+  assertClean(bad, 'sync stale')
+  assert.ok(json(bad).includes(ZH.lastRefreshFailed.replace('{time}', time).replace('{err}', 'boom')), '刷新失败时应说明显示的是更早的结果')
+  // 仓库行 / 场景行不再各有 ⟳：整张卡片只有标题行那一个，点它同时刷新三者
+  const repoTree = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': [repo()], 'RepoRow:1': 'octocat/dsh-mm-config-repo' })
+  assertClean(repoTree, 'repo row')
+  assert.ok(!json(repoTree).includes('⟳'), '仓库行不应再有 ⟳')
+  const sc = render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': [{ name: 'main', branch: 'main', current: true, hasRemote: true }] })
+  assertClean(sc, 'scenarios row')
+  assert.ok(!json(sc).includes('⟳'), '场景行不应再有 ⟳')
+  const whole = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': { synced: true, scenario: 'main', added: [], changed: [], removed: [], cachedAt: at }, 'RepoRow:0': [repo()], 'ScenarioSection:0': [] })
+  const w = assertClean(whole, 'sync card open')
+  assert.equal(w.buttons.filter((b) => b.length === 1 && b[0] === '⟳').length, 1, '整张云同步卡片只应有一个 ⟳')
+  assert.ok(json(whole).includes(ZH.lastRefresh.replace('{time}', time)), '标题行 ⟳ 悬停显示上次刷新时间')
+})
+
+test('outcomeText：按回写结果里的 hmr 字段给出剩余步骤（热生效 / 部分文件需重启 / 待重启模块 / 需重启 / 失败 / HMR 未启用）', () => {
+  const o = C.outcomeText
+  assert.equal(o(t, undefined), ZH.restartRequired)
+  assert.equal(o(t, { state: 'none' }), ZH.restartRequired)
+  assert.equal(o(t, { state: 'live', coversAll: true }), ZH.hmrLive)
+  assert.equal(o(t, { state: 'live', coversAll: false }), ZH.hmrLivePartialFiles)
+  assert.equal(o(t, { state: 'partial', detail: '2' }), ZH.hmrPending.replace('{n}', '2'))
+  assert.equal(o(t, { state: 'restart', detail: 'module-comparison' }), ZH.hmrRestartReason.replace('{reason}', 'module-comparison'))
+  assert.equal(o(t, { state: 'failed', detail: 'boom' }), ZH.hmrFailed.replace('{err}', 'boom'))
+  assert.equal(o(t, { state: 'unavailable' }), ZH.hmrUnavailable)
+})
+
+test('PlanList：按文件标注「热生效 / 需重启」并在顶上汇总；旧版响应（无 effect）不显示', () => {
+  const mk = (plan) => assertClean(render('PlanList', { t, plan }), 'plan')
+  const mixed = mk([{ path: 'profiles/web/cordis.patch.yml', action: 'overwrite', effect: 'live' }, { path: 'settings.yaml', action: 'overwrite', effect: 'restart' }, { path: 'x', action: 'same', effect: 'none' }])
+  const text = mixed.texts.join(' ')
+  for (const k of [ZH.effectLive, ZH.effectRestart, ZH.effectSummary.replace('{live}', '1').replace('{restart}', '1')]) assert.ok(text.includes(k), `应包含「${k}」`)
+  assert.ok(!mixed.texts.includes(ZH.effectRestart + '') || mixed.texts.filter((x) => x === ZH.effectLive).length === 1, '相同文件不标生效方式')
+  assert.ok(mk([{ path: 'profiles/web/cordis.yml', action: 'new', effect: 'live' }]).texts.join(' ').includes(ZH.effectSummaryAllLive.replace('{live}', '1')))
+  assert.ok(mk([{ path: 'settings.yaml', action: 'overwrite', effect: 'restart' }]).texts.join(' ').includes(ZH.effectSummaryAllRestart.replace('{restart}', '1')))
+  const legacyTree = render('PlanList', { t, plan: [{ path: 'settings.yaml', action: 'overwrite' }] })
+  const legacy = assertClean(legacyTree, 'legacy plan')
+  assert.ok(!legacy.texts.join(' ').includes(ZH.effectRestart) && !json(legacyTree).includes('dmmc-note'), '旧版响应没有 effect 时不显示徽标与汇总')
+})
+
+test('Gitee 模式：分段开关含 Gitee；未登录显示「登录 Gitee」+ Client Secret 填写入口与回调地址提示；已登录显示账号 / 自动续期 / 仓库 / 退出；GitHub 不受影响', () => {
+  const gitee = (over) => ({ appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: false, secretConfigured: false, callbackUrl: 'http://127.0.0.1:53198/oauth/callback/gitee', flow: { phase: 'idle' }, ...over })
+  const s = status({ settings: settings({ mode: 'gitee' }), gitee: gitee() })
+  const seg = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+  assertClean(seg, 'gitee seg')
+  assert.ok(json(seg).includes(ZH.modeGitee) && json(seg).includes(ZH.modeGithub) && json(seg).includes(ZH.modeUrl), '分段开关含 Gitee / GitHub / URL')
+  const tree = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+  const a = assertClean(tree, 'gitee login')
+  const text = a.texts.join(' ')
+  for (const k of [ZH.loginGitee, ZH.giteeSecret, ZH.secretMissing, ZH.giteeCallback.split('{url}')[0], 'http://127.0.0.1:53198/oauth/callback/gitee', ZH.oauthScopeNoteGitee.split('：')[0]]) assert.ok(text.includes(k), `应包含「${k}」`)
+  assert.ok(!text.includes(ZH.loginGithub), 'Gitee 模式不显示登录 GitHub')
+  const inS = status({ settings: settings({ mode: 'gitee' }), gitee: gitee({ authorized: true, secretConfigured: true, refreshable: true, user }) })
+  const tin = render('SyncCard', { ...base, status: inS, eff: inS.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [], 'ScenarioSection:0': [] })
+  const tinA = assertClean(tin, 'gitee in')
+  const tinText = tinA.texts.join(' ')
+  for (const k of ['The Octocat', ZH.tokenAutoRenew, ZH.logout, ZH.repo, ZH.scenario, ZH.refreshPolicy]) assert.ok(tinText.includes(k), `应包含「${k}」`)
+  assert.ok(!tinText.includes(ZH.secretMissing) && !tinText.includes(ZH.giteeSecret + ''), 'Secret 已配置时默认收起应用凭据')
+  const gh = assertClean(render('SyncCard', { ...base, status: status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } }), eff: status().settings }, { 'SyncCard:0': true }), 'github idle')
+  assert.ok(gh.texts.join(' ').includes(ZH.loginGithub) && !gh.texts.join(' ').includes(ZH.loginGitee), 'GitHub 模式仍显示登录 GitHub')
 })

@@ -6,8 +6,8 @@ const ZH = new Function('return ' + block[1])()
 const EN = new Function('return ' + block[2])()
 const used = new Set([...src.matchAll(/\b(?:t|tGlobal)\('([A-Za-z0-9_]+)'/g)].map((x) => x[1]))
 // 动态键：'plan' + Action（planNew/planOverwrite/planSame）；modeOff/modeUrl/modeGithub 经 Segmented options → t(key)；busy* 经 BUSY_LABEL 表
-for (const k of ['planNew', 'planOverwrite', 'planSame', 'modeOff', 'modeUrl', 'modeGithub']) used.add(k)
-const DYNAMIC = new Set(['plan'])
+for (const k of ['planNew', 'planOverwrite', 'planSame', 'effectLive', 'effectRestart', 'modeOff', 'modeUrl', 'modeGithub', 'modeGitee', 'loginGithub', 'loginGitee', 'oauthScopeNote', 'oauthScopeNoteGitee', 'appMissing', 'appMissingGitee']) used.add(k) // 三元表达式里的 t(cond ? 'a' : 'b') 正则抓不到
+const DYNAMIC = new Set(['plan', 'effect', 'mode'])
 const DYNAMIC_PREFIX = ['busy']
 const zhKeys = new Set(Object.keys(ZH)), enKeys = new Set(Object.keys(EN))
 const missZh = [...used].filter((k) => !zhKeys.has(k) && !DYNAMIC.has(k))

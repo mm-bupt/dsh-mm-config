@@ -23,6 +23,9 @@
  *  - 机密（GitHub token / git token）只进 ctx.credentials 记录（键为 "<scope>/<id>"，
  *    如 dsh-mm-config/github-token；modifyRecord 不校验键，写坏会让 dsh 启动失败），
  *    永不进 settings、永不进备份包（.credentials.yaml 默认排除）。
+ *  - GitHub 访问令牌会过期（默认 8 小时）：登录时一并保存刷新令牌；到期前主动续期，REST 401 /
+ *    git 认证失败时续期一次并重试，续不了就作废并明确要求重新登录。续期经 modifyRecord 在
+ *    跨进程锁内完成（刷新令牌一次性），见 oauth.js createTokenManager。
  */
 
 'use strict'
@@ -38,6 +41,7 @@ const gits = require('./git.js')
 const oauth = require('./oauth.js')
 const scenario = require('./scenario.js')
 const APP = require('./github-app.js')
+const GITEE = require('./gitee-app.js')
 
 let PLUGIN_VERSION = '0.0.0'
 try { PLUGIN_VERSION = require('../package.json').version || PLUGIN_VERSION } catch { /* ignore */ }
@@ -111,6 +115,11 @@ const DEFAULT_SETTINGS = {
   gitUsername: '',            // url 模式可选；空 = 按托管方默认（github→x-access-token，其它 oauth2）
   allowUnverifiedHost: false, // 自建/未知托管方的风险显式确认
   githubClientId: '',         // 可选：覆盖内置 OAuth App 的 Client ID（Device Flow，无 secret）
+  giteeClientId: '',           // 可选：覆盖内置 Gitee 应用的 Client ID（Client Secret 只存凭据库，不进设置）
+  // 刷新策略：同步状态 / 场景 / 仓库列表要走 git 与 GitHub API，打开设置页不再现算——有缓存直接给，
+  // 后台按间隔刷新；关闭后用各处的刷新按钮手动刷新
+  autoRefresh: true,
+  refreshIntervalMin: 30,     // 自动刷新间隔（分钟，5–1440）
 }
 
 function settingsSchema(S) {
@@ -129,32 +138,39 @@ function settingsSchema(S) {
     gitUsername: S.string(),
     allowUnverifiedHost: S.boolean(),
     githubClientId: S.string(),
+    giteeClientId: S.string(),
+    autoRefresh: S.boolean(),
+    refreshIntervalMin: S.number(),
   })
 }
 
 /** 规整设置：废弃值归零、默认值补齐（兼容旧版本的 gitee 模式与缺失字段）。 */
 function normalizeSettings(eff) {
   const out = { ...eff }
-  if (out.mode !== 'url' && out.mode !== 'github') out.mode = ''
+  if (out.mode !== 'url' && !oauth.PROVIDER_KEYS.includes(out.mode)) out.mode = ''
   if (!out.scenario) out.scenario = scenario.DEFAULT_SCENARIO
   if (!out.branch) out.branch = 'main'
+  out.refreshIntervalMin = Math.min(1440, Math.max(5, Math.round(Number(out.refreshIntervalMin) || 30)))
   return out
 }
 
 /** 当前同步目标的分支：github 模式由场景决定；url 模式为自由填写的 branch。 */
 function branchOf(eff) {
-  return eff.mode === 'github' ? scenario.branchForScenario(eff.scenario) : (eff.branch || 'main')
+  return oauth.isProvider(eff.mode) ? scenario.branchForScenario(eff.scenario) : (eff.branch || 'main')
 }
 
-/** 内置 OAuth App Client ID 的解析：设置项 > 环境变量 > 内置常量。 */
-function resolveGithubClientId(eff) {
-  const fromSettings = String(eff && eff.githubClientId || '').trim()
+/** OAuth 应用 Client ID 的解析（github | gitee）：设置项 > 环境变量 > 内置常量。 */
+function resolveClientId(eff, provider = 'github') {
+  const app = provider === 'gitee' ? GITEE : APP
+  const settingKey = provider === 'gitee' ? 'giteeClientId' : 'githubClientId'
+  const fromSettings = String(eff && eff[settingKey] || '').trim()
   if (fromSettings) return { clientId: fromSettings, source: 'settings' }
-  const fromEnv = String(process.env[APP.ENV_CLIENT_ID] || '').trim()
+  const fromEnv = String(process.env[app.ENV_CLIENT_ID] || '').trim()
   if (fromEnv) return { clientId: fromEnv, source: 'env' }
-  if (APP.CLIENT_ID) return { clientId: APP.CLIENT_ID, source: 'builtin' }
+  if (app.CLIENT_ID) return { clientId: app.CLIENT_ID, source: 'builtin' }
   return { clientId: '', source: null }
 }
+function resolveGithubClientId(eff) { return resolveClientId(eff, 'github') }
 
 /** 宿主凭据记录键 "<scope>/<id>"（与 @deepseek-ai/dsh-credentials 的 KEY_SEGMENT_PATTERN 一致）。 */
 const CRED_SCOPE = 'dsh-mm-config'
@@ -281,6 +297,18 @@ function httpError(status, message, detail) {
   return err
 }
 
+/**
+ * git 子进程的 GitHub 认证失败（令牌被拒）：git 自己的「Authentication failed」会随 git 语言环境翻译，
+ * 所以同时匹配 GitHub 服务端返回的英文 remote: 行。另有鉴权失败（令牌有效但无权访问）。
+ */
+const GIT_AUTH_FAILED = /Authentication failed|Invalid username or (?:password|token)|Support for password authentication was removed|could not read Username/
+const GIT_FORBIDDEN = /Permission to .* denied|returned error: 403/
+/** git 传输阶段的网络故障（连接失败 / 卡死被 low-speed 中止 / 被重置），与认证、鉴权失败区分开。 */
+const GIT_NETWORK_FAILURE = /超时中止|Operation too slow|Failed to connect|Connection timed out|Connection refused|couldn't connect|Could not resolve host|unable to access|Received HTTP code 5\d\d|Connection reset|SSL_ERROR_SYSCALL|unexpected EOF|Remote was suspended/i
+function isGitAuthFailure(e) { return GIT_AUTH_FAILED.test(String(e && e.message || e)) }
+/** 认证失败或网络故障（含超时中止）：都不能当成「分支不存在 / 尚未推送」吞掉。 */
+function isGitFetchFailure(e) { return isGitAuthFailure(e) || GIT_NETWORK_FAILURE.test(String(e && e.message || e)) }
+
 // ── 跨进程锁（多个 dsh 进程共享同一 $DSH_HOME 时防并发同步）───────────────
 
 async function acquireLock(lockFile) {
@@ -324,7 +352,8 @@ module.exports = {
   Config: Config ?? undefined,
   __internals: {
     DEFAULT_SETTINGS, DEFAULT_REPO_NAME, parseSettingsFile, parseClearedKeys, pickFileSettingsLayer,
-    buildFallbackConfig, settingsSchema, acquireLock, normalizeSettings, branchOf, resolveGithubClientId, credentialKey,
+    buildFallbackConfig, settingsSchema, acquireLock, normalizeSettings, branchOf, resolveClientId, resolveGithubClientId, credentialKey,
+    isGitAuthFailure, GIT_AUTH_FAILED, GIT_FORBIDDEN,
     getSchemaInfo: () => ({ schemaKind, schemasterySource, lastSchemasteryError }),
   },
 
@@ -354,6 +383,16 @@ module.exports = {
       } catch (e) { ctx.logger.warn(`dsh-mm-config: 写 state.json 失败: ${e && e.message}`) }
     }
     const stateLoaded = (async () => { await fsP.mkdir(dataDir, { recursive: true }).catch(() => {}); await persistState() })()
+
+    // ── 后台缓存：同步状态 / 场景列表 / 仓库列表 ─────────────────────────────
+    // 这些数据要走 git（fetch / ls-remote）或 GitHub API，慢且依赖网络：打开设置页时不再现算——有缓存
+    // 直接给（带 cachedAt / refreshError），后台按设置间隔刷新；改动同步状态的操作（推送 / 恢复 / 切换 /
+    // 选仓库 / 登录退出 / 改范围）使缓存失效，下一次读取现算。刷新失败时保留旧数据并记下错误。
+    const CACHE_KEYS = ['sync', 'scenarios', 'repos']
+    const CACHE_RELEVANT_SETTINGS = ['mode', 'repoUrl', 'repoFullName', 'scenario', 'branch', 'includeCredentials', 'extraIncludes', 'extraExcludes']
+    const cache = new Map() // key → { data, at, error }
+    let cacheTimer = null
+    let cacheRefreshing = null
 
     // ── 设置持久化（宿主通道 + 自持文件 + 墓碑 + 进程内覆写）──
     let fileSettings = {}
@@ -462,6 +501,10 @@ module.exports = {
         }
       }
       lastPersist = { ...lastPersist, hostOk, hostError, at: new Date().toISOString() }
+      // 同步相关设置变了 → 缓存作废（下次读取现算）；刷新策略变了 → 重排定时器
+      const touched = [...Object.keys(values), ...(cleared || [])]
+      if (touched.some((k) => CACHE_RELEVANT_SETTINGS.includes(k))) invalidateCache()
+      if (touched.some((k) => k === 'autoRefresh' || k === 'refreshIntervalMin')) scheduleCacheTimer()
       return { fileOk, hostOk, hostError }
     }
 
@@ -470,8 +513,11 @@ module.exports = {
     // modifyRecord 写入时不校验键、但启动加载时校验——写坏一个键会让 dsh 起不来，所以这里先验。
     const CRED = {
       token: credentialKey('github-token'),
+      giteeToken: credentialKey('gitee-token'),
+      giteeSecret: credentialKey('gitee-secret'), // Gitee 换令牌 / 续期都要 client_secret：只存凭据库
       git: credentialKey('git-token'),
     }
+    const TOKEN_KEY = { github: () => CRED.token, gitee: () => CRED.giteeToken }
     function requireCredentials() {
       if (!credentials || typeof credentials.modifyRecord !== 'function') {
         const err = new Error('宿主凭据服务不可用，无法保存机密（token）')
@@ -492,23 +538,44 @@ module.exports = {
       try { await credentials.deleteRecord(key) } catch { /* ignore */ }
     }
 
-    /** 取有效 GitHub token payload（Device Flow 签发的 OAuth App token 不过期，除非用户撤销）。 */
-    async function githubToken() {
-      const rec = await readCred(CRED.token)
-      const payload = rec && rec.kind === 'grant' ? rec.payload : null
-      return payload && payload.accessToken ? payload : null
+    // 访问令牌（GitHub / Gitee 各一份）：到期前主动续期、401 续期重试、续不了作废（逻辑在 oauth.createTokenManager）。
+    // 续期必须走 credentials.modifyRecord：进程内串行 + 跨进程文件锁 + 锁内重读，mutate 返回
+    // undefined = 不改并返回当前记录——多个 dsh 进程同时发现过期时只有一个真正去续。
+    const giteeSecret = async () => { const p = oauth.grantPayload(await readCred(CRED.giteeSecret)); return p && typeof p.secret === 'string' ? p.secret : '' }
+    const tokensByProvider = {}
+    for (const provider of oauth.PROVIDER_KEYS) {
+      const key = TOKEN_KEY[provider]()
+      tokensByProvider[provider] = oauth.createTokenManager({
+        provider,
+        clientId: () => resolveClientId(currentSettings(), provider).clientId,
+        clientSecret: provider === 'gitee' ? giteeSecret : undefined,
+        read: async () => {
+          const p = oauth.grantPayload(await readCred(key))
+          return p && p.accessToken && !p.invalid ? p : null
+        },
+        modify: (mutate) => requireCredentials().modifyRecord(key, mutate),
+        log: (m) => ctx.logger.info(`dsh-mm-config: ${m}`),
+      })
     }
-    async function requireGithubToken() {
-      const token = await githubToken()
-      if (!token) throw httpError(401, '尚未登录 GitHub（或已退出登录），请先完成登录授权')
-      return token
-    }
+    const tokens = tokensByProvider.github // 兼容旧名
+    /** 当前同步方式对应的令牌管理器（没配置时按 GitHub）。 */
+    const tokensFor = (eff) => tokensByProvider[oauth.isProvider(eff && eff.mode) ? eff.mode : 'github']
+    const githubUser = (user) => (user && user.login ? { login: user.login, name: user.name || user.login, avatar: user.avatar || '' } : null)
 
-    // Device Flow 管理器：宿主轮询 GitHub，Client 只轮询宿主状态
+    // 登录流程：GitHub 走 Device Flow（宿主轮询 GitHub）；Gitee 走授权码 + 本机回环回调（端口固定，须在应用里登记）
     const flowManager = oauth.createDeviceFlowManager({
       log: (m) => ctx.logger.info(`dsh-mm-config: ${m}`),
-      onToken: async (payload) => { await writeCred(CRED.token, payload) },
+      onToken: async (payload) => { await writeCred(CRED.token, payload); invalidateCache(['repos']) },
     })
+    const giteeFlow = oauth.createLoopbackFlow({
+      clientId: () => resolveClientId(currentSettings(), 'gitee').clientId,
+      clientSecret: giteeSecret,
+      scope: GITEE.SCOPE,
+      log: (m) => ctx.logger.info(`dsh-mm-config: ${m}`),
+      onToken: async (payload) => { await writeCred(CRED.giteeToken, payload); invalidateCache(['repos']) },
+    })
+    const flowFor = (provider) => (provider === 'gitee' ? giteeFlow : flowManager)
+    ctx.effect(() => () => giteeFlow.close(), 'dsh-mm-config: gitee loopback flow')
 
     // askpass 先于任何远端 git 命令落盘
     gits.writeAskpass().catch((e) => ctx.logger.warn(`dsh-mm-config: askpass 初始化失败: ${e && e.message}`))
@@ -548,8 +615,8 @@ module.exports = {
     let syncCurrent = null
 
     async function syncAuthEnv(eff) {
-      if (eff.mode === 'github') {
-        const token = await requireGithubToken()
+      if (oauth.isProvider(eff.mode)) { // github | gitee：同一套令牌管理，用户名按托管方
+        const token = await tokensFor(eff).validToken()
         return gits.authEnvFor(token.accessToken, gits.gitUsernameForUrl(eff.repoUrl))
       }
       if (eff.mode === 'url') {
@@ -567,12 +634,14 @@ module.exports = {
       return eff
     }
 
-    function requireGithubSyncConfig(eff) {
-      if (eff.mode !== 'github' || !eff.repoUrl || !eff.repoFullName) {
-        throw new Error('请先登录 GitHub 并选择同步仓库')
+    /** 场景功能用于 GitHub / Gitee 两种托管方模式；url 模式保留自由填写的 branch。 */
+    function requireOAuthSyncConfig(eff) {
+      if (!oauth.isProvider(eff.mode) || !eff.repoUrl || !eff.repoFullName) {
+        throw new Error(`请先登录 ${oauth.providerOf(eff.mode).label} 并选择同步仓库`)
       }
       return eff
     }
+    const requireGithubSyncConfig = requireOAuthSyncConfig // 兼容旧名
 
     async function gitReady(eff) {
       if (!(await gits.gitAvailable(eff.gitBinary))) throw new Error('找不到 git 可执行文件（可在设置里配置路径）')
@@ -580,11 +649,55 @@ module.exports = {
 
     /**
      * 统一的同步前置：git 可用 → 鉴权 env → askpass → 进程内串行 + 跨进程锁 → 镜像仓库就位（当前分支）。
-     * job(authEnv) 在锁内执行。
+     * job(eff, authEnv) 在锁内执行。
+     * GitHub 模式下 git 报认证失败（令牌被吊销，或本机时钟偏差让它提前过期）：有刷新令牌就续期
+     * 一次再试；续不了则作废，明确要求重新登录——而不是留一句 git 的「Authentication failed」。
      */
     async function withRepoLock(job) {
+      return withRepoLockAttempt(job, true)
+    }
+    /**
+     * 网络层面的失败（预检不通 / 连接失败 / 传输卡死被中止）换地址重试一次：对 github.com 的干扰是按时间窗
+     * 进行的，几秒后换一个地址往往就通。只重试一次，避免把真正的断网拖成漫长的等待。
+     */
+    async function withRepoLockAttempt(job, mayRetry) {
       const eff = requireSyncConfig(currentSettings())
+      try {
+        return await runLocked(eff, job)
+      } catch (e) {
+        if (!oauth.isProvider(eff.mode)) throw e
+        const msg = String(e && e.message || e)
+        const label = oauth.providerOf(eff.mode).label
+        const tokens = tokensFor(eff)
+        if (GIT_AUTH_FAILED.test(msg)) {
+          let renewed = null
+          let failure = null
+          try { renewed = await tokens.renew({ staleAccessToken: e.githubToken || '' }) } catch (e2) { failure = e2 }
+          if (renewed) return runLocked(eff, job)
+          await tokens.invalidate(e.githubToken || '', 'git authentication failed').catch(() => {})
+          throw httpError(401, `${oauth.unauthorizedMessage(eff.mode)}；自动续期失败：${failure.message || failure}`, { code: oauth.unauthorizedCode(eff.mode) })
+          throw httpError(401, `${label} 拒绝了本机保存的令牌（git 认证失败），且无法自动续期。请重新登录 ${label}`, { code: oauth.unauthorizedCode(eff.mode) })
+        }
+        if (GIT_FORBIDDEN.test(msg)) {
+          throw new Error(`${label} 拒绝访问仓库 ${eff.repoFullName}（403）：当前令牌无权访问。请确认仓库存在且该账号有权限，或重新登录有权限的账号`)
+        }
+        const unreachable = e && e.code === 'REMOTE_UNREACHABLE'
+        if (mayRetry && eff.repoUrl && (unreachable || GIT_NETWORK_FAILURE.test(msg))) {
+          ctx.logger.info(`dsh-mm-config: git 网络故障，换地址重试一次: ${msg.slice(0, 120)}`)
+          if (unreachable) await new Promise((r) => setTimeout(r, 3000))
+          gits.invalidateNetProbe(eff.repoUrl)
+          return withRepoLockAttempt(job, false)
+        }
+        throw e
+      }
+    }
+
+    /** withRepoLock 的一轮：可达性预检 → 鉴权 env → askpass → 跨进程锁 → 镜像仓库就位 → job。git 认证失败时把所用令牌附在错误上再抛出。 */
+    async function runLocked(eff, job) {
       await gitReady(eff)
+      // git(libcurl) 没有连接超时：远端黑洞时 fetch 会挂到系统 SYN 重试结束。先用 8 秒 TCP 预检快速失败并给出可操作的提示，
+      // 而不是让队列堵住、界面转圈几分钟后只报一句「宿主正忙」。
+      await gits.assertRemoteReachable(eff.repoUrl)
       const authEnv = await syncAuthEnv(eff)
       await gits.writeAskpass()
       const release = await acquireLock(lockFile)
@@ -592,6 +705,9 @@ module.exports = {
       try {
         await gits.ensureRepo({ binary: eff.gitBinary, dir: repoDir, url: eff.repoUrl, branch: branchOf(eff), authEnv })
         return await job(eff, authEnv)
+      } catch (e) {
+        if (authEnv && isGitAuthFailure(e)) e.githubToken = authEnv.DSH_MMC_TOKEN
+        throw e
       } finally {
         release()
       }
@@ -615,15 +731,17 @@ module.exports = {
 
     /**
      * 同步状态：把镜像仓库对齐到当前分支的远端，再与本机文件比对。
-     * 远端分支不存在 / 拉不到 → neverPushed（视为未同步）。
+     * 远端分支不存在 / 拉不到 → neverPushed（视为未同步）；但 GitHub 认证失败要原样抛出，
+     * 交给 withRepoLock 续期 / 要求重新登录，否则界面只会显示一句误导性的「尚未同步」。
      */
     async function computeSyncState(eff, authEnv) {
       const local = localFileSigs(eff)
       let remoteFiles
       try {
-        await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: branchOf(eff), authEnv })
+        await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: branchOf(eff), authEnv, skipFetch: true })
         remoteFiles = await gits.readConfigFiles(repoDir)
       } catch (e) {
+        if (isGitFetchFailure(e)) throw e
         return { synced: false, neverPushed: true, reason: String(e && e.message || e), added: local.map((f) => f.path), removed: [], changed: [], localCount: local.length, remoteCount: 0 }
       }
       const remoteMap = new Map(remoteFiles.map((f) => [f.path, f.sha1]))
@@ -648,6 +766,42 @@ module.exports = {
     }
 
     /**
+     * profile 组合文件：改了就能靠宿主 HMR 不重启直接重组。cordis.patch.yml 本身就在 HMR 的监视列表里
+     * （写完约 2 秒自动生效），cordis.yml / package.json 没被监视——所以回写后显式 reconcileProfile 一次，
+     * 三者都走热生效。其余文件（settings.yaml 等）仍需重启。
+     */
+    const COMPOSITION_FILE = /^(?:profiles\/[^/]+\/(?:cordis\.yml|cordis\.patch\.yml|package\.json)|cordis\.patch\.yml)$/
+    /** 预览计划里标注每个文件的生效方式：profile 组合文件且宿主 HMR 可用 → live（热生效）；否则 restart（需重启）；不变的不标。 */
+    function annotatePlan(plan) {
+      const svc = typeof ctx.get === 'function' ? ctx.get('hmr') : null
+      const live = !!(svc && typeof svc.reconcileProfile === 'function')
+      return plan.map((p) => ({ ...p, effect: p.action === 'same' ? 'none' : live && COMPOSITION_FILE.test(p.path) ? 'live' : 'restart' }))
+    }
+    /** 回写并尽量热生效；返回 { written, hmr: { state, coversAll, detail, warnings } }。
+     *  state: none（没写组合文件）| live（已热生效）| partial（组合生效，但有已加载模块需重启）| restart | unavailable（HMR 未启用）| failed */
+    async function applyWithHmr(list, plan) {
+      const written = await files.applyFiles(dh, list, plan)
+      const composition = written.filter((p) => COMPOSITION_FILE.test(p))
+      const hmr = { state: 'none', coversAll: false, detail: null, warnings: [] }
+      if (composition.length === 0) return { written, hmr }
+      hmr.coversAll = composition.length === written.length
+      const svc = typeof ctx.get === 'function' ? ctx.get('hmr') : null
+      if (!svc || typeof svc.reconcileProfile !== 'function') { hmr.state = 'unavailable'; return { written, hmr } }
+      try {
+        const run = () => svc.reconcileProfile()
+        const r = await (typeof svc.runExclusive === 'function' ? svc.runExclusive(run) : run())
+        hmr.warnings = (r && r.warnings) || []
+        if (r && r.restartReason) { hmr.state = 'restart'; hmr.detail = String(r.restartReason) }
+        else if (r && Array.isArray(r.pending) && r.pending.length > 0) { hmr.state = 'partial'; hmr.detail = String(r.pending.length) }
+        else hmr.state = 'live'
+      } catch (e) {
+        hmr.state = 'failed'
+        hmr.detail = String(e && e.message || e)
+      }
+      return { written, hmr }
+    }
+
+    /**
      * 用镜像仓库当前检出分支 config/ 里的配置回写本地（恢复 / 切换场景 / 继承其它场景时调用）。
      * 写前自动拍安全快照（label：pre-restore | pre-switch）。云端没有配置返回 null。
      */
@@ -657,8 +811,8 @@ module.exports = {
       let safety = null
       try { safety = await saveSnapshot(label) } catch (e) { ctx.logger.warn(`dsh-mm-config: 回写前快照失败: ${e && e.message}`) }
       const plan = files.planApply(dh, remoteFiles)
-      const written = await files.applyFiles(dh, remoteFiles, plan)
-      return { written, total: remoteFiles.length, safetySnapshot: safety && safety.name || null }
+      const { written, hmr } = await applyWithHmr(remoteFiles, plan)
+      return { written, total: remoteFiles.length, safetySnapshot: safety && safety.name || null, hmr }
     }
 
     async function runPush() {
@@ -694,7 +848,7 @@ module.exports = {
               kind: 'repo', instanceId: state.instanceId, host: hostname(),
               includeCredentials: eff.includeCredentials === true, pluginVersion: PLUGIN_VERSION, files: manifestFiles,
             }),
-            scenario: eff.mode === 'github' ? eff.scenario : null,
+            scenario: oauth.isProvider(eff.mode) ? eff.scenario : null,
             branch,
           }
           const semantic = (m) => JSON.stringify({ files: m.files, includeCredentials: m.includeCredentials, scenario: m.scenario, branch: m.branch })
@@ -756,14 +910,14 @@ module.exports = {
       const syncState = await computeSyncState(eff, authEnv)
       let hasTarget = true
       if (!same) {
-        try { await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: targetBranch, authEnv }) } catch { hasTarget = false }
+        try { await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: targetBranch, authEnv }) } catch (e) { if (isGitFetchFailure(e)) throw e; hasTarget = false }
       }
       let plan = null
       let total = 0
       if (hasTarget) {
         const remoteFiles = await gits.readConfigFiles(repoDir)
         total = remoteFiles.length
-        if (total > 0) plan = files.planApply(dh, remoteFiles)
+        if (total > 0) plan = annotatePlan(files.planApply(dh, remoteFiles))
       }
       return { scenario: target, branch: targetBranch, same, unsynced: syncState, hasTarget, hasBackup: total > 0, total, plan }
     }
@@ -781,7 +935,7 @@ module.exports = {
       const syncState = await computeSyncState(eff, authEnv)
       assertGate(eff, syncState, body)
       let hasTarget = true
-      try { await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: targetBranch, authEnv }) } catch { hasTarget = false }
+      try { await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: targetBranch, authEnv }) } catch (e) { if (isGitFetchFailure(e)) throw e; hasTarget = false }
       const applied = hasTarget ? await applyRemoteConfig('pre-switch') : null
       await persistSettings({ scenario: target }, [])
       state.lastResult = { kind: 'switch', ok: true, at: new Date().toISOString(), scenario: target, branch: targetBranch, applied: !!applied, safetySnapshot: applied && applied.safetySnapshot || null }
@@ -830,18 +984,118 @@ module.exports = {
       }
     }
 
-    async function selectGithubRepo(eff, fullName, allowPublic) {
-      const token = await requireGithubToken()
-      const repo = await oauth.getRepo(token.accessToken, fullName)
+    async function selectOAuthRepo(eff, provider, fullName, allowPublic) {
+      const repo = await tokensByProvider[provider].request((token) => oauth.getRepo(token.accessToken, fullName, provider))
       if (!repo) throw new Error(`仓库 ${fullName} 不存在或不可见`)
       assertRepoPolicy(eff, repo, allowPublic)
       const same = repo.fullName.toLowerCase() === String(eff.repoFullName || '').toLowerCase()
       await persistSettings({
-        mode: 'github', repoUrl: gits.githubHttpsCloneUrl(repo.fullName), repoFullName: repo.fullName,
+        mode: provider, repoUrl: gits.providerCloneUrl(provider, repo.fullName), repoFullName: repo.fullName,
         repoPrivate: repo.private, scenario: same ? eff.scenario : scenario.DEFAULT_SCENARIO,
         allowUnverifiedHost: false,
       }, [])
       return repo
+    }
+
+    // ── 缓存的现算 / 刷新 / 读取 ────────────────────────────────────────────
+
+    /** 各缓存项的现算。失败抛错；「远端分支不存在」属于合法的「尚未推送」，不算失败。 */
+    async function computeCacheData(key, provider = 'github') {
+      if (key === 'repos') {
+        return tokensByProvider[provider].request(async (token) => ({
+          repos: await oauth.listRepos(token.accessToken, provider),
+          login: token.user && token.user.login || '',
+          defaultRepoName: DEFAULT_REPO_NAME,
+        }))
+      }
+      return withSyncLock(() => withRepoLock(async (eff, authEnv) => {
+        if (key === 'scenarios') { requireOAuthSyncConfig(eff); return runScenarioList(eff, authEnv) }
+        const s = await computeSyncState(eff, authEnv)
+        if (s.neverPushed && s.reason && !/couldn't find remote ref|Remote branch .* not found/i.test(s.reason)) throw new Error(s.reason)
+        return { ...s, scenario: oauth.isProvider(eff.mode) ? eff.scenario : null, branch: branchOf(eff) }
+      }))
+    }
+
+    /** 该缓存项目前是否适用（没配置同步方式 / GitHub 未选仓库时不算）。 */
+    function cacheApplicable(key) {
+      const eff = currentSettings()
+      if (!eff.mode || !eff.repoUrl) return false
+      if (key === 'repos') return oauth.isProvider(eff.mode)
+      if (key === 'scenarios') return oauth.isProvider(eff.mode) && !!eff.repoFullName
+      return true
+    }
+
+    /** 缓存键：仓库列表按托管方区分（repos:github / repos:gitee）。 */
+    const cacheKeyOf = (key, provider) => (key === 'repos' ? `repos:${provider || 'github'}` : key)
+    function invalidateCache(keys = CACHE_KEYS) {
+      for (const k of keys) {
+        if (k === 'repos') { for (const existing of [...cache.keys()]) if (existing.startsWith('repos')) cache.delete(existing) }
+        else cache.delete(k)
+      }
+    }
+
+    /** 现算一项并写入缓存；失败时保留旧数据、记录错误与尝试时间。 */
+    async function refreshCache(key, provider) {
+      const prev = cache.get(cacheKeyOf(key, provider))
+      const at = Date.now()
+      try {
+        const data = await computeCacheData(key, provider)
+        cache.set(cacheKeyOf(key, provider), { data, at, error: null })
+      } catch (e) {
+        cache.set(cacheKeyOf(key, provider), { data: prev && prev.data || null, at, error: e })
+      }
+      return cache.get(cacheKeyOf(key, provider))
+    }
+
+    /** 刷新全部适用的缓存项（定时器 / 启动预热 / 手动「全部刷新」）；同一时刻只跑一轮。 */
+    function refreshCacheAll() {
+      if (cacheRefreshing) return cacheRefreshing
+      cacheRefreshing = (async () => {
+        for (const key of CACHE_KEYS) if (cacheApplicable(key)) await refreshCache(key, oauth.isProvider(currentSettings().mode) ? currentSettings().mode : 'github')
+      })().finally(() => { cacheRefreshing = null })
+      return cacheRefreshing
+    }
+
+    /** 读缓存：有且未要求强制 → 直接给（带 cachedAt / refreshError）；否则现算。没有可用数据时抛出原错误。 */
+    async function serveCache(key, force, provider = 'github') {
+      const hit = !force && cache.get(cacheKeyOf(key, provider))
+      if (hit && hit.data) return { ...hit.data, cachedAt: hit.at, refreshError: hit.error ? String(hit.error.message || hit.error) : null }
+      const entry = await refreshCache(key, provider)
+      if (!entry.data) throw entry.error || new Error('缓存刷新失败')
+      return { ...entry.data, cachedAt: entry.at, refreshError: entry.error ? String(entry.error.message || entry.error) : null }
+    }
+
+    function scheduleCacheTimer() {
+      if (cacheTimer) { clearInterval(cacheTimer); cacheTimer = null }
+      if (!currentSettings().autoRefresh) return
+      cacheTimer = setInterval(() => { void refreshCacheAll() }, currentSettings().refreshIntervalMin * 60 * 1000)
+      cacheTimer.unref?.()
+    }
+    scheduleCacheTimer()
+    // 启动预热：配置好同步后稍后在后台算一遍，用户打开设置页时直接有缓存可用
+    const cacheWarmup = setTimeout(() => { if (currentSettings().autoRefresh) void refreshCacheAll() }, 15000)
+    cacheWarmup.unref?.()
+    ctx.effect(() => () => { if (cacheTimer) clearInterval(cacheTimer); clearTimeout(cacheWarmup) }, 'dsh-mm-config: cache timer')
+
+    /** 给界面的托管方状态（GitHub / Gitee 同形；Gitee 多出 secretConfigured / callbackUrl）。 */
+    async function providerStatus(provider) {
+      const app = resolveClientId(currentSettings(), provider)
+      const gh = await tokensByProvider[provider].status()
+      const out = {
+        appConfigured: !!app.clientId,
+        appSource: app.source,
+        defaultRepoName: DEFAULT_REPO_NAME,
+        authorized: gh.authorized,
+        user: githubUser(gh.user),
+        refreshable: gh.refreshable,
+        tokenExpiresAt: gh.expiresAt,
+        flow: flowFor(provider).status(),
+      }
+      if (provider === 'gitee') {
+        out.secretConfigured = !!(await giteeSecret())
+        out.callbackUrl = oauth.giteeRedirectUri()
+      }
+      return out
     }
 
     // ── HTTP API ──
@@ -856,7 +1110,7 @@ module.exports = {
           res.end()
           return
         }
-        const fail = (e, status) => sendJson(res, status || (e && e.status) || 400, { error: String(e && e.message || e), ...((e && e.detail) || {}) })
+        const fail = (e, status) => sendJson(res, status || (e && e.status) || 400, { error: String(e && e.message || e), code: e && e.code, ...((e && e.detail) || {}) })
         try {
           const url = new URL(req.url || '/', 'http://dsh.local')
           const path = url.pathname.replace(/\/+$/, '')
@@ -868,8 +1122,6 @@ module.exports = {
             await stateLoaded
             const eff = currentSettings()
             const gitRec = await readCred(CRED.git)
-            const token = await githubToken()
-            const app = resolveGithubClientId(eff)
             sendJson(res, 200, {
               instanceId: state.instanceId,
               dshHome: dh,
@@ -878,17 +1130,20 @@ module.exports = {
               repoExists: await gits.isGitRepo(eff.gitBinary, repoDir).catch(() => false),
               settings: eff,
               branch: branchOf(eff),
-              scenario: eff.mode === 'github' ? { name: eff.scenario, branch: branchOf(eff) } : null,
+              scenario: oauth.isProvider(eff.mode) ? { name: eff.scenario, branch: branchOf(eff) } : null,
               hasGitToken: !!(gitRec && gitRec.kind === 'grant' && gitRec.payload && gitRec.payload.token),
-              github: {
-                appConfigured: !!app.clientId,
-                appSource: app.source,
-                defaultRepoName: DEFAULT_REPO_NAME,
-                authorized: !!token,
-                user: token && token.user ? { login: token.user.login, name: token.user.name, avatar: token.user.avatar } : null,
-                flow: flowManager.status(),
-              },
+              // 托管方状态（GitHub / Gitee 同形）：刷新令牌在手 → 访问令牌到期会自动续期；tokenExpiresAt 为空 = 不过期的令牌
+              github: await providerStatus('github'),
+              gitee: await providerStatus('gitee'),
               credentialsAvailable: !!credentials,
+              cache: {
+                autoRefresh: eff.autoRefresh === true,
+                intervalMin: eff.refreshIntervalMin,
+                entries: Object.fromEntries(CACHE_KEYS.map((k) => {
+                  const e = cache.get(cacheKeyOf(k, oauth.isProvider(eff.mode) ? eff.mode : 'github'))
+                  return [k, e ? { at: e.at, ok: !!e.data && !e.error, error: e.error ? String(e.error.message || e.error) : null } : null]
+                })),
+              },
               lastPushAt: state.lastPushAt,
               lastPullAt: state.lastPullAt,
               lastResult: state.lastResult,
@@ -961,7 +1216,7 @@ module.exports = {
             const body = await readJsonBody(req)
             try {
               const snap = await files.readSnapshot(body.name)
-              sendJson(res, 200, { ok: true, manifest: snap.manifest, plan: files.planApply(dh, snap.files), total: snap.files.length })
+              sendJson(res, 200, { ok: true, manifest: snap.manifest, plan: annotatePlan(files.planApply(dh, snap.files)), total: snap.files.length })
             } catch (e) { fail(e, 404) }
             return
           }
@@ -973,8 +1228,8 @@ module.exports = {
               let safety = null
               try { safety = await saveSnapshot('pre-restore') } catch (e) { ctx.logger.warn(`dsh-mm-config: 恢复前快照失败: ${e && e.message}`) }
               const plan = files.planApply(dh, snap.files)
-              const written = await files.applyFiles(dh, snap.files, plan)
-              sendJson(res, 200, { ok: true, written, total: snap.files.length, safetySnapshot: safety && safety.name || null })
+              const { written, hmr } = await applyWithHmr(snap.files, plan)
+              sendJson(res, 200, { ok: true, written, total: snap.files.length, safetySnapshot: safety && safety.name || null, hmr })
             } catch (e) { fail(e) }
             return
           }
@@ -1004,7 +1259,7 @@ module.exports = {
             try {
               const buf = await readBody(req, MAX_ZIP_BODY)
               const { manifest, files: list } = files.readBackupZip(buf)
-              const plan = files.planApply(dh, list)
+              const plan = annotatePlan(files.planApply(dh, list))
               sendJson(res, 200, { ok: true, manifest, plan })
             } catch (e) { fail(e) }
             return
@@ -1017,51 +1272,72 @@ module.exports = {
               let safety = null
               try { safety = await saveSnapshot('pre-import') } catch (e) { ctx.logger.warn(`dsh-mm-config: 导入前快照失败: ${e && e.message}`) }
               const plan = files.planApply(dh, list)
-              const written = await files.applyFiles(dh, list, plan)
-              sendJson(res, 200, { ok: true, written, total: list.length, safetySnapshot: safety && safety.name || null })
+              const { written, hmr } = await applyWithHmr(list, plan)
+              sendJson(res, 200, { ok: true, written, total: list.length, safetySnapshot: safety && safety.name || null, hmr })
             } catch (e) { fail(e) }
             return
           }
 
-          // ── GitHub 登录（Device Flow）──
+          // ── 托管方登录：GitHub 走 Device Flow，Gitee 走授权码 + 本机回环回调。?provider=gitee，缺省 github ──
+          const provider = oauth.isProvider(q.get('provider')) ? q.get('provider') : 'github'
           if (req.method === 'POST' && path === P + '/oauth/begin') {
             try {
-              const app = resolveGithubClientId(currentSettings())
-              if (!app.clientId) throw new Error('未配置 GitHub OAuth App 的 Client ID（内置常量为空，且未设置环境变量 ' + APP.ENV_CLIENT_ID + '）')
-              const result = await flowManager.begin(app.clientId)
-              sendJson(res, 200, { ok: true, ...result })
+              const app = resolveClientId(currentSettings(), provider)
+              if (!app.clientId) throw new Error(`未配置 ${oauth.providerOf(provider).label} 应用的 Client ID（内置常量为空，且未设置环境变量）`)
+              if (provider === 'gitee' && !(await giteeSecret())) throw new Error('尚未填写 Gitee 应用的 Client Secret（换令牌与续期都必须带它），请先在下方填写')
+              const result = await flowFor(provider).begin(app.clientId)
+              sendJson(res, 200, { ok: true, provider, ...result })
             } catch (e) { fail(e) }
             return
           }
 
           if (req.method === 'GET' && path === P + '/oauth/status') {
-            const token = await githubToken()
+            const gh = await tokensByProvider[provider].status()
             sendJson(res, 200, {
-              authorized: !!token,
-              user: token && token.user ? { login: token.user.login, name: token.user.name, avatar: token.user.avatar } : null,
-              flow: flowManager.status(),
+              provider,
+              authorized: gh.authorized,
+              user: githubUser(gh.user),
+              refreshable: gh.refreshable,
+              tokenExpiresAt: gh.expiresAt,
+              flow: flowFor(provider).status(),
             })
             return
           }
 
           if (req.method === 'POST' && path === P + '/oauth/cancel') {
-            flowManager.cancel()
+            flowFor(provider).cancel()
             sendJson(res, 200, { ok: true })
             return
           }
 
           if (req.method === 'POST' && path === P + '/oauth/logout') {
-            await deleteCred(CRED.token)
-            flowManager.cancel()
+            await deleteCred(TOKEN_KEY[provider]())
+            flowFor(provider).cancel()
             await persistSettings({ mode: '', repoUrl: '', repoFullName: '', repoPrivate: false, scenario: scenario.DEFAULT_SCENARIO, allowUnverifiedHost: false }, [])
+            sendJson(res, 200, { ok: true })
+            return
+          }
+
+          // Gitee Client Secret：只写不读回（凭据库），状态接口只报「已配置」
+          if (req.method === 'PUT' && path === P + '/oauth/gitee/secret') {
+            try {
+              const body = await readJsonBody(req)
+              const secret = String(body.secret || '').trim()
+              if (!secret) throw new Error('Client Secret 不能为空')
+              await writeCred(CRED.giteeSecret, { secret, savedAt: Date.now() })
+              sendJson(res, 200, { ok: true })
+            } catch (e) { fail(e) }
+            return
+          }
+          if (req.method === 'POST' && path === P + '/oauth/gitee/secret/clear') {
+            await deleteCred(CRED.giteeSecret)
             sendJson(res, 200, { ok: true })
             return
           }
 
           if (req.method === 'GET' && path === P + '/oauth/repos') {
             try {
-              const token = await requireGithubToken()
-              sendJson(res, 200, { ok: true, repos: await oauth.listRepos(token.accessToken), login: token.user && token.user.login || '', defaultRepoName: DEFAULT_REPO_NAME })
+              sendJson(res, 200, { ok: true, ...(await serveCache('repos', q.get('refresh') === '1', provider)) })
             } catch (e) { fail(e) }
             return
           }
@@ -1069,13 +1345,15 @@ module.exports = {
           // 仓库存在性检查：不带 owner 时默认落在登录用户名下（默认 dsh-mm-config-repo）
           if (req.method === 'GET' && path === P + '/oauth/repos/check') {
             try {
-              const token = await requireGithubToken()
               const raw = String(q.get('name') || '').trim()
               if (!raw) throw new Error('请输入仓库名')
-              const fullName = raw.includes('/') ? raw : `${token.user && token.user.login || ''}/${raw}`.replace(/^\//, '')
-              if (!/^[\w.-]+\/[\w.-]+$/.test(fullName)) throw new Error('仓库名只允许字母、数字、- _ .，形如 owner/repo 或 repo')
-              const repo = await oauth.getRepo(token.accessToken, fullName)
-              sendJson(res, 200, { ok: true, fullName, exists: !!repo, repo, canCreate: !repo })
+              const r = await tokensByProvider[provider].request(async (token) => {
+                const fullName = raw.includes('/') ? raw : `${token.user && token.user.login || ''}/${raw}`.replace(/^\//, '')
+                if (!/^[\w.-]+\/[\w.-]+$/.test(fullName)) throw new Error('仓库名只允许字母、数字、- _ .，形如 owner/repo 或 repo')
+                const repo = await oauth.getRepo(token.accessToken, fullName, provider)
+                return { fullName, exists: !!repo, repo, canCreate: !repo }
+              })
+              sendJson(res, 200, { ok: true, ...r })
             } catch (e) { fail(e) }
             return
           }
@@ -1084,17 +1362,18 @@ module.exports = {
           if (req.method === 'POST' && path === P + '/oauth/repos/create') {
             try {
               const body = await readJsonBody(req)
-              const token = await requireGithubToken()
               const eff = currentSettings()
+              const createProvider = oauth.isProvider(body.provider) ? body.provider : provider
               const isPrivate = body.isPrivate !== false
               if (!isPrivate && eff.includeCredentials === true) {
                 throw httpError(403, '已开启「包含凭据库」，不能创建公开仓库（会把所有服务商令牌推送给所有人）', { code: 'PUBLIC_REPO_BLOCKED' })
               }
-              const repo = await oauth.createRepo(token.accessToken, {
+              const repo = await tokensByProvider[createProvider].request((token) => oauth.createRepo(token.accessToken, {
                 owner: String(body.owner || '').trim(), name: String(body.name || '').trim(), isPrivate,
                 login: token.user && token.user.login || '',
-              })
-              if (!repo || !repo.fullName) throw new Error('GitHub 未返回仓库信息')
+              }, createProvider))
+              if (!repo || !repo.fullName) throw new Error(`${oauth.providerOf(createProvider).label} 未返回仓库信息`)
+              invalidateCache(['repos'])
               sendJson(res, 200, { ok: true, repo })
             } catch (e) { fail(e) }
             return
@@ -1104,8 +1383,9 @@ module.exports = {
           if (req.method === 'POST' && path === P + '/repo/select') {
             try {
               const body = await readJsonBody(req)
-              const repo = await selectGithubRepo(currentSettings(), parseFullName(body.fullName), body.allowPublic === true)
-              sendJson(res, 200, { ok: true, repo, repoUrl: gits.githubHttpsCloneUrl(repo.fullName) })
+              const selectProvider = oauth.isProvider(body.provider) ? body.provider : oauth.isProvider(currentSettings().mode) ? currentSettings().mode : 'github'
+              const repo = await selectOAuthRepo(currentSettings(), selectProvider, parseFullName(body.fullName), body.allowPublic === true)
+              sendJson(res, 200, { ok: true, repo, repoUrl: gits.providerCloneUrl(selectProvider, repo.fullName) })
             } catch (e) { fail(e) }
             return
           }
@@ -1152,24 +1432,26 @@ module.exports = {
           // 清除 URL 模式保存的令牌（凭据只能覆盖不能删会带来困惑，补上显式清除）
           if (req.method === 'POST' && path === P + '/repo/token/clear') {
             await deleteCred(CRED.git)
+            invalidateCache()
             sendJson(res, 200, { ok: true })
             return
           }
 
           // ── 同步 ──
+          // 状态检查走缓存：打开设置页不再现算；?refresh=1 强制刷新（各处的 ⟳ 按钮）
           if (req.method === 'POST' && path === P + '/sync/check') {
             try {
-              const r = await withSyncLock(() => withRepoLock(async (eff, authEnv) => {
-                const s = await computeSyncState(eff, authEnv)
-                return { ...s, scenario: eff.mode === 'github' ? eff.scenario : null, branch: branchOf(eff) }
-              }))
-              sendJson(res, 200, { ok: true, ...r })
+              sendJson(res, 200, { ok: true, ...(await serveCache('sync', q.get('refresh') === '1')) })
             } catch (e) { fail(e) }
             return
           }
 
           if (req.method === 'POST' && path === P + '/sync/push') {
-            try { sendJson(res, 200, { ok: true, ...(await withSyncLock(() => runPush())) }) } catch (e) { fail(e) }
+            try {
+              const r = await withSyncLock(() => runPush())
+              invalidateCache(['sync', 'scenarios'])
+              sendJson(res, 200, { ok: true, ...r })
+            } catch (e) { fail(e) }
             return
           }
 
@@ -1179,7 +1461,7 @@ module.exports = {
               const r = await withSyncLock(() => withRepoLock(async (eff, authEnv) => {
                 await gits.fetchAndReset({ binary: eff.gitBinary, dir: repoDir, branch: branchOf(eff), authEnv })
                 const remoteFiles = await gits.readConfigFiles(repoDir)
-                return { scenario: eff.scenario, branch: branchOf(eff), plan: remoteFiles.length ? files.planApply(dh, remoteFiles) : null, total: remoteFiles.length }
+                return { scenario: eff.scenario, branch: branchOf(eff), plan: remoteFiles.length ? annotatePlan(files.planApply(dh, remoteFiles)) : null, total: remoteFiles.length }
               }))
               sendJson(res, 200, { ok: true, ...r })
             } catch (e) { fail(e) }
@@ -1187,15 +1469,18 @@ module.exports = {
           }
 
           if (req.method === 'POST' && path === P + '/sync/pull') {
-            try { sendJson(res, 200, { ok: true, ...(await withSyncLock(() => runPull())) }) } catch (e) { fail(e) }
+            try {
+              const r = await withSyncLock(() => runPull())
+              invalidateCache(['sync', 'scenarios'])
+              sendJson(res, 200, { ok: true, ...r })
+            } catch (e) { fail(e) }
             return
           }
 
           // ── 场景（仅 GitHub 模式；url 模式保留自由填写的 branch）──
           if (req.method === 'POST' && path === P + '/scenario/list') {
             try {
-              const r = await withSyncLock(() => withRepoLock((eff, authEnv) => { requireGithubSyncConfig(eff); return runScenarioList(eff, authEnv) }))
-              sendJson(res, 200, { ok: true, ...r })
+              sendJson(res, 200, { ok: true, ...(await serveCache('scenarios', q.get('refresh') === '1')) })
             } catch (e) { fail(e) }
             return
           }
@@ -1203,7 +1488,7 @@ module.exports = {
           if (req.method === 'POST' && path === P + '/scenario/preview') {
             const body = await readJsonBody(req)
             try {
-              const r = await withSyncLock(() => withRepoLock((eff, authEnv) => { requireGithubSyncConfig(eff); return runScenarioPreview(body, eff, authEnv) }))
+              const r = await withSyncLock(() => withRepoLock((eff, authEnv) => { requireOAuthSyncConfig(eff); return runScenarioPreview(body, eff, authEnv) }))
               sendJson(res, 200, { ok: true, ...r })
             } catch (e) { fail(e) }
             return
@@ -1214,9 +1499,10 @@ module.exports = {
             const create = path.endsWith('/create')
             try {
               const r = await withSyncLock(() => withRepoLock((eff, authEnv) => {
-                requireGithubSyncConfig(eff)
+                requireOAuthSyncConfig(eff)
                 return create ? runScenarioCreate(body, eff, authEnv) : runScenarioSwitch(body, eff, authEnv)
               }))
+              invalidateCache(['sync', 'scenarios'])
               sendJson(res, 200, { ok: true, ...r })
             } catch (e) { fail(e) }
             return

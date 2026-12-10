@@ -1,7 +1,7 @@
 {
   "name": "dsh-mm-config",
-  "version": "0.3.1",
-  "description": "dsh 插件 · DeepSeek Harness 配置管理：配置备份导出 / 导入、本地快照、云同步（GitHub Device Flow 登录后选择仓库与应用场景，或普通 Git 仓库 URL）。",
+  "version": "0.4.0",
+  "description": "dsh 插件 · DeepSeek Harness 配置管理：配置备份导出 / 导入、本地快照、云同步（GitHub Device Flow / Gitee 授权码登录后选择仓库与应用场景，或普通 Git 仓库 URL）。",
   "license": "MIT",
   "keywords": [
     "dsh",
