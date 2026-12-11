@@ -168,6 +168,12 @@ const ZH = {
   giteeSecretHint: 'Client Secret 只存本机凭据库，不进设置 / 备份 / 仓库。',
   giteeCallback: 'Gitee 应用的「回调地址」必须与它完全一致：{url}',
   loopbackHint: '已在本机 127.0.0.1:53198 等待 Gitee 回调；浏览器需与 dsh 在同一台机器。完成授权后这里会自动登录。',
+  loopbackHintRemote: 'dsh 正在它所在的机器上等待 Gitee 回调（127.0.0.1:53198）。回调地址指向的是浏览器所在的电脑：本页面经 {origin} 打开，浏览器多半在另一台机器上，授权后跳转到的回调页会显示「无法访问」——这是正常的，按下方提示手动完成登录即可。',
+  manualCallbackHint: '浏览器打不开回调地址？回到 Gitee 授权后跳转到的那个页面，复制地址栏里的完整地址（或其中的 code），粘贴到这里，点「完成登录」。',
+  manualCallbackPlaceholder: '粘贴回调后的完整地址，或其中的 code',
+  completeLogin: '完成登录',
+  busyCompleteLogin: '完成登录',
+  manualCallbackNeedsRestart: '宿主还不支持手动完成登录（dsh 加载的还是升级前的插件代码）：请重启 dsh 后再试。',
   appCredentials: '应用凭据',
   clientIdHint: 'Client ID 不是机密（Device Flow 无 secret）；需要自建应用时再填，平时用内置即可。',
   loggingIn: '等待你在浏览器完成授权…',
@@ -402,6 +408,12 @@ const EN = {
   giteeSecretHint: 'The Client Secret stays in the host credential vault — never in settings, backups or the repo.',
   giteeCallback: 'The Gitee app callback URL must match this exactly: {url}',
   loopbackHint: 'Waiting for the Gitee callback on 127.0.0.1:53198; the browser must run on the same machine as dsh. Sign-in completes automatically after authorization.',
+  loopbackHintRemote: 'dsh is waiting for the Gitee callback on its own machine (127.0.0.1:53198). The callback address points at the computer the browser runs on: this page was opened via {origin}, so the browser is most likely on another machine and the callback page will show "can\'t be reached" after authorizing — that is expected; finish sign-in manually as shown below.',
+  manualCallbackHint: 'Browser cannot open the callback address? Go back to the page Gitee redirected to, copy the full address from the address bar (or just the code), paste it here and click "Finish sign-in".',
+  manualCallbackPlaceholder: 'Paste the full callback address, or the code',
+  completeLogin: 'Finish sign-in',
+  busyCompleteLogin: 'finishing sign-in',
+  manualCallbackNeedsRestart: 'The host does not support finishing sign-in manually yet (dsh still runs the plugin code loaded before the upgrade): restart dsh and try again.',
   appCredentials: 'App credentials',
   clientIdHint: 'The Client ID is not a secret (Device Flow needs no secret); only fill it in to use your own app.',
   loggingIn: 'Waiting for you to authorize in the browser…',
@@ -507,7 +519,7 @@ const BUSY_LABEL = {
   'repo-select': 'busyRepoSelect', 'oauth-begin': 'busyLogin', logout: 'busyLogout', 'save-app': 'busySave', 'git-binary': 'busySave', 'save-scope': 'busySave',
   'clear-token': 'busySave', 'clear-app': 'busySave', snapshot: 'busySnapshot', export: 'busyExport', 'import-preview': 'busyImport', 'import-apply': 'busyImport',
   'restore-preview': 'busyPreview', restore: 'busyRestore', connect: 'busyConnect', 'mode-off': 'busyMode', 'mode-github': 'busyMode', 'mode-url': 'busyMode', disconnect: 'busyMode',
-  'save-refresh': 'busySave', 'save-secret': 'busySave',
+  'save-refresh': 'busySave', 'save-secret': 'busySave', 'oauth-complete': 'busyCompleteLogin',
 }
 
 // ── API ────────────────────────────────────────────────────────────────────
@@ -948,7 +960,9 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
   // 若收起时卸载、展开时重新挂载，就会再次读取并闪一下加载态——看起来像「点一下就刷新」
   const config = h('div', { className: 'dmmc-cfg', hidden: !open || undefined },
     modeRow,
-    providerOf(mode) && h(OAuthConfig, { t, status, eff, provider: providerOf(mode), busy, run, setNotice, refresh, bump, seq }),
+    // key = 托管方：切换 GitHub / Gitee 时整个托管方配置区重新挂载——仓库 / 场景列表、已输入的凭据、登录中间态
+    // 都属于原来的托管方，不能被原地复用到另一个托管方上（否则 GitHub 的仓库列表会出现在 Gitee 下面）
+    providerOf(mode) && h(OAuthConfig, { key: providerOf(mode), t, status, eff, provider: providerOf(mode), busy, run, setNotice, refresh, bump, seq }),
     mode === 'url' && h(UrlSync, { t, status, eff, busy, run, setNotice }),
     // url 模式没有 GitHub 配置区，刷新配置放在配置区末尾
     mode === 'url' && h(RefreshPolicy, { t, eff, busy, run, setNotice }))
@@ -1085,6 +1099,22 @@ function providerStatus(status, provider) { return (status && status[provider]) 
 /** 同步方式显示名（动态文案键 modeOff / modeGithub / modeGitee / modeUrl）。 */
 function modeLabel(t, mode) { return t(mode === 'github' ? 'modeGithub' : mode === 'gitee' ? 'modeGitee' : mode === 'url' ? 'modeUrl' : 'modeOff') }
 
+/** 页面的访问来源（协议 + 主机 + 端口），取不到时为空串。 */
+function pageOrigin() {
+  try { const loc = typeof window !== 'undefined' ? window.location : null; return (loc && loc.origin) || '' } catch { return '' }
+}
+/**
+ * 设置页不是从本机回环地址打开的（经反向代理 / 隧道访问）→ 浏览器多半在另一台机器上，
+ * Gitee 回调的 127.0.0.1:53198 指向的是浏览器那台电脑，到不了 dsh：等待态要直接给出手动完成的指引。
+ */
+function isRemoteOrigin() {
+  try {
+    const loc = typeof window !== 'undefined' ? window.location : null
+    if (!loc || !loc.hostname) return false
+    return !/^(127\.0\.0\.1|localhost|\[::1\]|::1)$/i.test(String(loc.hostname))
+  } catch { return false }
+}
+
 function OAuthConfig({ t, status, eff, provider, busy, run, setNotice, refresh, bump, seq }) {
   const gh = providerStatus(status, provider)
   const label = t('mode' + provider[0].toUpperCase() + provider.slice(1))
@@ -1112,10 +1142,10 @@ function OAuthConfig({ t, status, eff, provider, busy, run, setNotice, refresh, 
  * 账号行：只放登录状态本身。GitHub 走 Device Flow（输入一次性代码）；Gitee 走授权码 + 本机回环回调
  * （浏览器打开授权页，Gitee 回调到 127.0.0.1:53198，宿主换令牌）。退出登录在 OAuthConfig 底部。
  * 应用凭据：GitHub 平时不需要碰（内置 Client ID 即可）；Gitee 必须填 Client Secret（换令牌 / 续期都要），
- * 所以未配置时一直显示，配置后收起为一个小开关。
+ * 所以缺配置时一直显示（跟随当前状态，而非挂载时的初值），配置后收起为一个小开关。
  */
 function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
-  // hooks: 0 clientId, 1 secret, 2 copied, 3 authUrl, 4 showApp
+  // hooks: 0 clientId, 1 secret, 2 copied, 3 authUrl, 4 appOpen（用户手动展开应用凭据）, 5 pasted（手动完成登录：粘贴的回调地址）
   const gh = providerStatus(status, provider)
   const flow = gh.flow || { phase: 'idle' }
   const pending = flow.phase === 'pending'
@@ -1127,7 +1157,12 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
   const [copied, setCopied] = useState(false)
   const [authUrl, setAuthUrl] = useState('')
   const needApp = isGitee ? (!gh.appConfigured || !gh.secretConfigured) : !gh.appConfigured
-  const [showApp, setShowApp] = useState(needApp)
+  // 面板是否显示由「当前缺不缺配置」决定，不能只在挂载那一刻用 useState 初值算一次：账号行是原地重渲染的
+  // （GitHub → Gitee 切换、保存 / 失效后的 Secret 都是已挂载组件上 status 变化），初值停在 false 就会
+  // 「红字提示在下方填写，下面却既没有输入框也没有开关」。用户手动展开 / 收起只在配置齐全时才有意义。
+  const [appOpen, setAppOpen] = useState(false)
+  const showApp = needApp || appOpen
+  const [pasted, setPasted] = useState('')
 
   // 授权进行中：轮询宿主状态（GitHub 由宿主向 GitHub 轮询设备码；Gitee 由宿主等回调）
   useEffect(() => {
@@ -1145,6 +1180,16 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
     return () => clearInterval(id)
   }, [pending])
   useEffect(() => { setCopied(false) }, [flow.userCode])
+  // Gitee 授权页地址只存在组件状态里，页面刷新后会丢：进行中时向宿主取回（resume 不发起新流程），
+  // 否则等待态里「打开 Gitee 授权页」按钮不见了，授权码过期后没法重新授权
+  useEffect(() => {
+    if (!pending || !isGitee || authUrl) return
+    let alive = true
+    api.post('/oauth/begin' + q + '&resume=1')
+      .then((r) => { if (alive && r && r.authorizeUrl) setAuthUrl(r.authorizeUrl) })
+      .catch(() => { /* 取不回不影响登录：回调到达 / 手动完成仍然生效 */ })
+    return () => { alive = false }
+  }, [pending, isGitee])
 
   const mins = flow.expiresAt ? Math.max(1, Math.ceil((flow.expiresAt - Date.now()) / 60000)) : 15
 
@@ -1173,7 +1218,8 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
       ' ', t('giteeSecretHint')),
     !isGitee && h('p', { className: 'dmmc-desc' }, t('clientIdHint')))
 
-  const appToggle = isGitee && !needApp && h(Btn, { onClick: () => setShowApp(!showApp) }, t('appCredentials'))
+  // 配置齐全时才给开关（缺配置时面板常开，没有可切换的状态）
+  const appToggle = isGitee && !needApp && h(Btn, { onClick: () => setAppOpen(!appOpen), 'aria-expanded': appOpen }, t('appCredentials'))
 
   let body
   if (gh.authorized) {
@@ -1197,14 +1243,39 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
       h(Note, { tone: 'ok' }, h('div', null, t('deviceIntro', { min: mins })), codeRow),
       waitRow)
   } else if (pending && isGitee) {
+    // 回调地址 127.0.0.1:53198 指向的是浏览器所在的电脑：经反向代理 / 隧道访问 dsh 时它到不了宿主，
+    // 授权后会落在一个「无法访问」的页面上——code 和 state 就在那个页面的地址栏里，粘贴回来由宿主完成同一条换令牌路径
+    const remote = isRemoteOrigin()
+    const completeManually = async () => {
+      const text = pasted.trim()
+      if (!text) return
+      // 宿主是升级前加载的旧代码时没有这个接口（404）：说清楚怎么办，而不是一句「not found」
+      const r = await run('oauth-complete', () => api.post('/oauth/callback' + q, { callback: text }).catch((e) => {
+        if (e && e.status === 404) throw new Error(t('manualCallbackNeedsRestart'))
+        throw e
+      }))
+      // 成功后 run 内的 refresh 会让账号行切到「已登录」；失败原因由 run 显示在提示条上，流程仍在进行，可换新的回调地址重试
+      if (r && r.ok) setPasted('')
+    }
+    const manualPanel = h('div', { className: 'dmmc-sub' },
+      h('p', { className: 'dmmc-desc' }, t('manualCallbackHint')),
+      h('div', { className: 'dmmc-row' },
+        h('input', {
+          className: 'dmmc-input', value: pasted, placeholder: t('manualCallbackPlaceholder'), spellCheck: false, autoComplete: 'off',
+          'aria-label': t('completeLogin'),
+          onChange: (e) => setPasted(e.target.value),
+          onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); void completeManually() } },
+        }),
+        h(Btn, { primary: true, busy: busy === 'oauth-complete', disabled: !!busy || !pasted.trim(), onClick: completeManually }, t('completeLogin'))))
     const waitRow = h('div', { className: 'dmmc-row' },
       h('span', { className: 'dmmc-busy' }, h(Spinner), t('loggingIn')),
       h('div', { className: 'dmmc-spacer' }),
       authUrl && h(Btn, { onClick: () => window.open(authUrl, '_blank') }, t('openGitee')),
-      h(Btn, { danger: true, disabled: !!busy, onClick: () => { setAuthUrl(''); run('oauth-cancel', () => api.post('/oauth/cancel' + q)) } }, t('cancelLogin')))
+      h(Btn, { danger: true, disabled: !!busy, onClick: () => { setAuthUrl(''); setPasted(''); run('oauth-cancel', () => api.post('/oauth/cancel' + q)) } }, t('cancelLogin')))
     body = h('div', { className: 'dmmc-col' },
-      h(Note, { tone: 'ok' }, t('loopbackHint')),
-      waitRow)
+      h(Note, { tone: remote ? 'warn' : 'ok' }, t(remote ? 'loopbackHintRemote' : 'loopbackHint', { origin: pageOrigin() })),
+      waitRow,
+      manualPanel)
   } else {
     body = h('div', { className: 'dmmc-col' },
       h('p', { className: 'dmmc-desc' }, t(isGitee ? 'oauthScopeNoteGitee' : 'oauthScopeNote')),

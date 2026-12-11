@@ -289,6 +289,7 @@ function giteeRedirectUri(port = GITEE.LOOPBACK_PORT) {
 /**
  * 管理一次一进行的授权码登录：begin() 在本机回环端口起一个临时 HTTP 服务等 Gitee 回调，
  * 返回授权页地址由浏览器打开；回调带着 code+state 回来 → 校验 state → 换令牌 → onToken 落库 → 回一个「可以关掉」的页面。
+ * 浏览器到不了回环地址时（dsh 在另一台机器 / 容器里），用 completeManually() 以用户粘贴回来的回调地址走同一条路径。
  * status() 不暴露 state / code。
  */
 function createLoopbackFlow({ port = GITEE.LOOPBACK_PORT, path = GITEE.LOOPBACK_PATH, clientId, clientSecret, scope, log = () => {}, onToken, timeoutMs = 10 * 60 * 1000, random = crypto.randomBytes }) {
@@ -328,18 +329,46 @@ function createLoopbackFlow({ port = GITEE.LOOPBACK_PORT, path = GITEE.LOOPBACK_
     if (!a.state || state !== a.state) { fail(a, 'Gitee 回调的 state 与发起时不一致（可能是过期的回调页），请重新登录'); send(page('安全校验失败', '请回到 dsh 重新发起登录。'), 400); return }
     void (async () => {
       try {
-        const payload = await exchangeGiteeCode({ code, clientId: cidOf(), clientSecret: await secretOf(), redirectUri: a.redirectUri })
-        const user = await getUser(payload.accessToken, 'gitee').catch(() => null)
-        await onToken({ ...payload, user, provider: 'gitee', clientId: cidOf(), obtainedAt: Date.now() })
-        a.phase = 'authorized'
-        a.error = null
-        close(a) // 授权完成：关掉回环服务与超时计时器
+        const user = await exchangeAndSave(a, code)
         send(page('Gitee 授权成功', `已登录为 <b>${(user && (user.name || user.login)) || ''}</b>，可以关闭此页面回到 dsh。`))
       } catch (e) {
         fail(a, `Gitee 授权码换取失败: ${e && e.message || e}`)
         send(page('授权失败', `${String(e && e.message || e).replace(/</g, '&lt;')}<br>可以关闭此页面，回到 dsh 重新发起登录。`), 500)
       }
     })()
+  }
+
+  /** 换令牌并落库（回环回调与手动完成共用；调用方先校验 state）。成功即结束流程并关掉回环服务。 @returns 保存下来的用户信息（取不到为 null） */
+  async function exchangeAndSave(a, code) {
+    const payload = await exchangeGiteeCode({ code, clientId: cidOf(), clientSecret: await secretOf(), redirectUri: a.redirectUri })
+    const user = await getUser(payload.accessToken, 'gitee').catch(() => null)
+    await onToken({ ...payload, user, provider: 'gitee', clientId: cidOf(), obtainedAt: Date.now() })
+    a.phase = 'authorized'
+    a.error = null
+    close(a) // 授权完成：关掉回环服务与超时计时器
+    return user
+  }
+
+  /**
+   * 手动完成登录（浏览器到不了回环地址时的兜底）：dsh 在另一台机器 / 容器里、经反向代理或端口转发访问时，
+   * 浏览器里的 127.0.0.1 指的是浏览器那台电脑，Gitee 回调落不到本机。用户把授权后跳转到的完整回调地址
+   * （或其中的 code）粘贴回设置页，由界面转交到这里——与回环回调走同一条换令牌路径。
+   *
+   * 与回环回调不同，失败不作废进行中的流程：用户就在设置页上，重新打开授权页拿一个新的 code 即可重试。
+   * 粘贴的内容不带 state（只贴了 code）时不校验 state——手动粘贴本身就是用户本人的操作。
+   * @returns {Promise<object>} 完成后的 status()
+   */
+  async function completeManually(input) {
+    const a = attempt
+    if (!a || a.phase !== 'pending' || !a.state) throw new Error('没有进行中的 Gitee 登录，请先点「登录 Gitee」')
+    const parsed = parseGiteeCallback(input)
+    if (parsed.error) throw new Error(`Gitee 授权被拒绝：${parsed.errorDescription || parsed.error}`)
+    if (!parsed.code) throw new Error('粘贴的内容里没有找到 code：请复制 Gitee 授权后跳转到的那个页面地址栏里的完整地址')
+    if (parsed.state && parsed.state !== a.state) throw new Error('这个回调不属于当前这次登录（state 不一致，多半是上一次登录留下的地址）：请回到 Gitee 授权页重新授权，再粘贴最新的回调地址')
+    if (a.completing) throw new Error('正在处理上一个回调，请稍候再试')
+    a.completing = true
+    try { await exchangeAndSave(a, parsed.code) } finally { a.completing = false }
+    return status()
   }
 
   /** 发起登录；已有进行中的流程则原样返回（幂等）。 */
@@ -366,10 +395,49 @@ function createLoopbackFlow({ port = GITEE.LOOPBACK_PORT, path = GITEE.LOOPBACK_
     return { ...status(), authorizeUrl: a.authorizeUrl, port: actualPort }
   }
 
+  /**
+   * 取回进行中流程的授权页地址（不发起新流程）：设置页刷新后，界面上「打开 Gitee 授权页」按钮靠它恢复。
+   * 没有进行中的流程时等价于 status()。
+   */
+  function resume() {
+    if (attempt && attempt.phase === 'pending' && attempt.authorizeUrl) return { phase: 'pending', authorizeUrl: attempt.authorizeUrl, already: true }
+    return status()
+  }
+
   function cancel() { close(attempt); attempt = null }
   function closeFlow() { cancel() }
 
-  return { begin, cancel, status, close: closeFlow, redirectUri: giteeRedirectUri(port) }
+  return { begin, cancel, status, resume, completeManually, close: closeFlow, redirectUri: giteeRedirectUri(port) }
+}
+
+/**
+ * 从用户粘贴的内容里取 Gitee 回调参数：完整回调地址、只有 query 串（code=…&state=…）或单独的 code 都可以，
+ * 地址前后夹着别的文字也行。
+ * @param {{callback?: string, code?: string, state?: string}} input（不是对象时按空处理）
+ * @returns {{code: string, state: string, error: string, errorDescription: string}}
+ */
+function parseGiteeCallback(input) {
+  const src = input && typeof input === 'object' && !Array.isArray(input) ? input : {}
+  const out = { code: String(src.code || '').trim(), state: String(src.state || '').trim(), error: '', errorDescription: '' }
+  const raw = String(src.callback || '').trim()
+  if (!raw) return out
+  const target = (raw.match(/https?:\/\/[^\s"'<>]+/i) || [raw])[0]
+  let params = null
+  try {
+    // 完整地址 / 相对路径按 URL 解析；只有 query 串时补一个基底
+    params = new URL(/^[a-z][a-z0-9+.-]*:/i.test(target) || target.startsWith('/') ? target : 'http://callback/' + (target.startsWith('?') ? target : '?' + target)).searchParams
+  } catch { /* 不是 URL：下面按「单独的 code」处理 */ }
+  const pcode = params && params.get('code')
+  // 用户在 Gitee 上拒绝授权时回调只有 error / error_description、没有 code
+  if (params) { out.error = params.get('error') || ''; out.errorDescription = params.get('error_description') || '' }
+  if (pcode) {
+    out.code = pcode
+    out.state = params.get('state') || ''
+  } else if (!out.code && !out.error && /^[\w.-]{16,256}$/.test(target)) {
+    // 不带 code= 的单行文本：整串当作 code（Gitee 的授权码是 64 位十六进制）
+    out.code = target
+  }
+  return out
 }
 
 /**
@@ -691,6 +759,7 @@ module.exports = {
   giteeRedirectUri,
   exchangeGiteeCode,
   refreshGiteeToken,
+  parseGiteeCallback,
   createLoopbackFlow,
   apiHeaders,
   apiRequest,

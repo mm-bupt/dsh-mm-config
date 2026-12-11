@@ -5,6 +5,7 @@
  * useEffect 收集后执行一次（并执行其清理函数）。目的：让每个组件在各种状态分支（未登录 /
  * 设备码 / 已登录 / 仓库下拉各态 / 场景列表、新建展开、闸门、预览 / 标题行各状态）下都真正渲染一遍，
  * 捕获运行时错误（undefined 属性访问、非法节点、select value 无对应 option 等）。
+ * mount() 在此之上模拟「同一实例重渲染」（保留 hook 状态、只换 props），覆盖挂载之后才变出来的状态。
  */
 
 import { test } from 'node:test'
@@ -14,7 +15,9 @@ import { readFileSync } from 'node:fs'
 // ── 极简 hooks 运行时 ──────────────────────────────────────────────────────
 
 const Fragment = Symbol('Fragment')
-let current = { name: '', hooks: [] }
+/** 一个组件实例的 hook 槽位：hooks 跨渲染保留（mount 重渲染），cursor 是本次渲染读到的下标（每次渲染从 0 起）。 */
+const newInst = (name, hooks = []) => ({ name, hooks, cursor: 0 })
+let current = newInst('')
 const overrides = {}
 const effects = []
 
@@ -24,21 +27,26 @@ const FakeReact = {
     return { type, props: props || {}, kids: kids.flat(9).filter((k) => k !== null && k !== undefined && k !== false && k !== true) }
   },
   useState(init) {
-    const i = current.hooks.length++
-    const key = current.name + ':' + i
-    if (key in overrides) current.hooks[i] = overrides[key]
-    else if (!(i in current.hooks)) current.hooks[i] = typeof init === 'function' ? init() : init
-    return [current.hooks[i], (v) => { current.hooks[i] = typeof v === 'function' ? v(current.hooks[i]) : v }]
+    // setter 绑定到调用时的那个实例（而非模块变量 current）：事件回调在渲染之外调用时也要写回同一实例
+    const inst = current
+    const i = inst.cursor++
+    const key = inst.name + ':' + i
+    if (key in overrides) inst.hooks[i] = overrides[key]
+    else if (!(i in inst.hooks)) inst.hooks[i] = typeof init === 'function' ? init() : init
+    return [inst.hooks[i], (v) => { inst.hooks[i] = typeof v === 'function' ? v(inst.hooks[i]) : v }]
   },
   useEffect(fn, deps) {
-    const i = current.hooks.length++
-    const prev = current.hooks[i]
+    const inst = current
+    const i = inst.cursor++
+    const prev = inst.hooks[i]
     const changed = !prev || !deps || deps.some((d, j) => d !== prev.deps[j])
-    current.hooks[i] = { deps }
-    if (changed) effects.push(fn)
+    // 依赖变了：先执行上一次的清理函数（等价于 React 在重跑 effect 之前做清理）
+    if (changed && prev && typeof prev.cleanup === 'function') prev.cleanup()
+    inst.hooks[i] = { deps, cleanup: changed ? null : prev.cleanup }
+    if (changed) effects.push({ inst, i, fn })
   },
   useRef(v) {
-    const i = current.hooks.length++
+    const i = current.cursor++
     if (!(i in current.hooks)) current.hooks[i] = { current: v }
     return current.hooks[i]
   },
@@ -48,40 +56,96 @@ const FakeReact = {
 
 const src = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
 const fakeRequire = (id) => { if (id === 'react') return FakeReact; throw new Error('unexpected require: ' + id) }
+/** 模块里的 window：组件只在事件回调里用 window.open；页面来源（location）由个别用例临时设上。 */
+const fakeWindow = {}
 const mod = { exports: {} }
-new Function('require', 'module', 'exports', 'window', 'navigator', 'document', src)(fakeRequire, mod, mod.exports, {}, {}, {})
+new Function('require', 'module', 'exports', 'window', 'navigator', 'document', src)(fakeRequire, mod, mod.exports, fakeWindow, {}, {})
 
 const C = mod.exports.__components
 assert.ok(C && C.SettingsPage && C.SyncCard && C.RepoRow && C.ScenarioSection, '__components 应导出')
 
-/** 渲染一个组件（含子函数组件），执行一次 effect（含清理），返回根节点。 */
+/** 渲染一个组件（含子函数组件），执行一次 effect（随后执行其清理函数），返回根节点。 */
 function render(name, props, state = {}) {
   for (const k of Object.keys(overrides)) delete overrides[k]
   Object.assign(overrides, state)
-  effects.length = 0
-  current = { name, hooks: [] }
-  let node
-  try { node = C[name](props) } finally { current = { name: '', hooks: [] } }
-  const tree = expand(node)
-  const cleanups = effects.map((fn) => fn()).filter((f) => typeof f === 'function')
+  const { tree, cleanups } = paint(name, props, null)
   for (const c of cleanups) c()
   return tree
 }
 
-function expand(node) {
+/**
+ * 模拟 React 的重渲染：同一位置的组件实例（按「组件名 + key」的树内路径识别）跨渲染保留 hook 状态，只换 props。
+ * useState 初值只在首次渲染生效——「挂载之后才变出来的状态」用单次 render 测不出来（例如先停在 GitHub、再切到 Gitee）。
+ * effect 的清理函数像 React 一样留到「依赖变化后重跑之前」或 unmount() 才执行，所以 effect 里发起的异步请求
+ * 可以在渲染之后回来更新状态。overrides 只作用于首次渲染。返回 { tree: 首次渲染结果, render(props?), unmount() }。
+ */
+function mount(name, props, state = {}) {
+  for (const k of Object.keys(overrides)) delete overrides[k]
+  Object.assign(overrides, state)
+  const cache = new Map()
+  const api = {
+    render: (next) => {
+      const tree = paint(name, next || props, cache).tree
+      for (const k of Object.keys(overrides)) delete overrides[k]
+      return tree
+    },
+    // 卸载：执行仍挂着的清理函数（停掉轮询等）
+    unmount: () => { for (const c of pendingCleanups(cache.values())) c() },
+  }
+  api.tree = api.render(props)
+  return api
+}
+
+/** 一批组件实例上仍挂着的 effect 清理函数。 */
+function pendingCleanups(instances) {
+  const out = []
+  for (const inst of instances) for (const slot of inst.hooks) if (slot && typeof slot.cleanup === 'function') out.push(slot.cleanup)
+  return out
+}
+
+/**
+ * 渲染一次并执行 effect。cache 为空 = 每个组件都是新实例（单次渲染）；否则按路径复用实例（重渲染）。
+ * 返回 { tree, cleanups }：cleanups 是本次渲染之后仍挂着的清理函数（单次渲染 = 全部，mount 重渲染 = 尚未被执行的）。
+ */
+function paint(name, props, cache) {
+  effects.length = 0
+  const touched = new Set()
+  let inst = cache && cache.get(name)
+  if (!inst) { inst = newInst(name); if (cache) cache.set(name, inst) }
+  touched.add(inst)
+  current = inst
+  inst.cursor = 0 // 重渲染：下标从头数，hooks 槽位沿用
+  let node
+  try { node = C[name](props) } finally { current = newInst('') }
+  const tree = expand(node, cache, [name], touched)
+  for (const e of effects) {
+    const cleanup = e.fn()
+    // 清理函数记回 hook 槽位：依赖变化后重跑之前、或卸载时执行
+    e.inst.hooks[e.i] = { deps: e.inst.hooks[e.i].deps, cleanup: typeof cleanup === 'function' ? cleanup : null }
+  }
+  return { tree, cleanups: pendingCleanups(touched) }
+}
+
+function expand(node, cache = null, trail = [], touched = new Set()) {
   if (node === null || node === undefined || typeof node !== 'object') return node
-  if (Array.isArray(node)) return node.map((n) => expand(n))
+  if (Array.isArray(node)) return node.map((n) => expand(n, cache, trail, touched))
   if (typeof node.type === 'function') {
-    const inst = { name: node.type.name, hooks: [] }
+    // 实例身份 = 树内路径（组件名 + key）：单次渲染每个节点各是一个新实例；mount 重渲染时同一位置复用、保留 hook
+    const at = trail.concat(node.type.name + (node.props && node.props.key != null ? '#' + node.props.key : ''))
+    const path = at.join('/')
+    let inst = cache && cache.get(path)
+    if (!inst) { inst = newInst(node.type.name); if (cache) cache.set(path, inst) }
+    touched.add(inst)
     const saved = current
     current = inst
+    inst.cursor = 0 // 重渲染：下标从头数，hooks 槽位沿用
     let inner
     try { inner = node.type({ ...(node.props || {}), children: node.kids }) } finally { current = saved }
-    return { type: node.type.name, props: node.props, kids: [expand(inner)] }
+    return { type: node.type.name, props: node.props, kids: [expand(inner, cache, at, touched)] }
   }
   // hidden 的元素不可见：内容按「未渲染」处理（收起的配置区仍挂载，但不该出现在可见文本里）
   if (node.props && node.props.hidden === true) return { type: node.type, props: node.props, kids: [] }
-  return { type: node.type, props: node.props || {}, kids: (node.kids || []).map((k) => expand(k)) }
+  return { type: node.type, props: node.props || {}, kids: (node.kids || []).map((k) => expand(k, cache, trail, touched)) }
 }
 
 /** 遍历树：收集文本、校验 <select value> 必须对应一个 option、按钮文字非空。 */
@@ -459,4 +523,181 @@ test('Gitee 模式：分段开关含 Gitee；未登录显示「登录 Gitee」+ 
   assert.ok(!tinText.includes(ZH.secretMissing) && !tinText.includes(ZH.giteeSecret + ''), 'Secret 已配置时默认收起应用凭据')
   const gh = assertClean(render('SyncCard', { ...base, status: status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } }), eff: status().settings }, { 'SyncCard:0': true }), 'github idle')
   assert.ok(gh.texts.join(' ').includes(ZH.loginGithub) && !gh.texts.join(' ').includes(ZH.loginGitee), 'GitHub 模式仍显示登录 GitHub')
+})
+
+test('切到 Gitee 时账号行是原地重渲染：还缺 Client Secret 就必须在红字下方给出填写面板；保存后收起为「应用凭据」开关，可再展开；Secret 失效时面板自己回来', () => {
+  const gitee = (over = {}) => ({ appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: false, secretConfigured: false, callbackUrl: 'http://127.0.0.1:53198/oauth/callback/gitee', flow: { phase: 'idle' }, ...over })
+  const giteeStatus = (over) => status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: gitee(over) })
+  const btn = (tree, label) => findNodes(tree, (n) => n.type === 'button' && textsOf(n).join('') === label)[0]
+  // 先停在 GitHub（Client ID 内置，不需要应用凭据），再点分段开关切到 Gitee：
+  // useState 初值只在首次渲染生效，之后「缺不缺配置」变了，面板必须跟着当前状态走
+  const gh = status()
+  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'ScenarioSection:0': [] })
+  assert.ok(!audit(m.tree).texts.join(' ').includes(ZH.giteeSecret), 'GitHub 模式没有 Secret 输入')
+  const missing = giteeStatus()
+  const t2 = m.render({ ...base, status: missing, eff: missing.settings })
+  const text2 = assertClean(t2, 'gitee: secret missing').texts.join(' ')
+  assert.ok(text2.includes(ZH.secretMissing), '缺 Secret 时有红字提示')
+  for (const k of [ZH.giteeSecret, ZH.saveSecret, ZH.giteeSecretHint, ZH.giteeCallback.split('{url}')[0], gitee().callbackUrl]) {
+    assert.ok(text2.includes(k), `红字说「请在下方填写」，下方就必须有「${k}」`)
+  }
+  assert.equal(btn(t2, ZH.loginGitee).props.disabled, true, '没填 Secret 时「登录 Gitee」禁用')
+  assert.equal(btn(t2, ZH.appCredentials), undefined, '缺配置时面板常开，没有「应用凭据」开关')
+  // 保存成功 → 宿主报已配置：面板自动收起，留开关；「登录 Gitee」可用
+  const saved = giteeStatus({ secretConfigured: true })
+  const t3 = m.render({ ...base, status: saved, eff: saved.settings })
+  const text3 = assertClean(t3, 'gitee: secret saved').texts.join(' ')
+  assert.ok(!text3.includes(ZH.secretMissing) && !text3.includes(ZH.saveSecret), '保存后默认收起应用凭据')
+  assert.equal(btn(t3, ZH.loginGitee).props.disabled, false, '填了 Secret 后「登录 Gitee」可用')
+  assert.equal(btn(t3, ZH.appCredentials).props['aria-expanded'], false)
+  // 点开关 → 展开（可重填覆盖，占位说明已保存）；再点 → 收起
+  btn(t3, ZH.appCredentials).props.onClick()
+  const t4 = m.render({ ...base, status: saved, eff: saved.settings })
+  const text4 = assertClean(t4, 'gitee: reopened').texts.join(' ')
+  for (const k of [ZH.giteeSecret, ZH.saveSecret]) assert.ok(text4.includes(k), `点开关后应展开并含「${k}」`)
+  assert.ok(json(t4).includes(ZH.secretConfigured), '输入框占位应说明已保存')
+  assert.equal(btn(t4, ZH.appCredentials).props['aria-expanded'], true)
+  btn(t4, ZH.appCredentials).props.onClick()
+  assert.ok(!assertClean(m.render({ ...base, status: saved, eff: saved.settings }), 'gitee: closed').texts.join(' ').includes(ZH.saveSecret), '再点开关收起')
+  // 收起后 Secret 失效（凭据库记录被清 / 换了应用）：面板必须自己回来，而不是只剩红字
+  const lost = giteeStatus()
+  const text6 = assertClean(m.render({ ...base, status: lost, eff: lost.settings }), 'gitee: secret lost').texts.join(' ')
+  assert.ok(text6.includes(ZH.secretMissing) && text6.includes(ZH.saveSecret), 'Secret 失效时填写面板重新出现')
+})
+
+test('切换托管方时配置区按托管方重新挂载：GitHub 下的仓库列表不沿用到 Gitee', () => {
+  const gitee = (over = {}) => ({ appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: true, secretConfigured: true, user: { login: 'gitee-user', name: 'Gitee User', avatar: '' }, callbackUrl: 'http://127.0.0.1:53198/oauth/callback/gitee', flow: { phase: 'idle' }, ...over })
+  // 两边都已登录：GitHub 下仓库列表已加载并展开
+  const gh = status({ settings: settings({ repoFullName: '' }) })
+  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'RepoRow:3': true, 'ScenarioSection:0': [] })
+  assert.ok(assertClean(m.tree, 'github repos').texts.join(' ').includes(repo().fullName), 'GitHub 下显示 GitHub 的仓库列表')
+  // 切到 Gitee：仓库行属于另一个托管方，必须重新读取，而不是沿用 GitHub 的列表
+  const gi = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: gitee() })
+  const t2 = m.render({ ...base, status: gi, eff: gi.settings })
+  const text2 = assertClean(t2, 'gitee repos').texts.join(' ')
+  assert.ok(text2.includes('Gitee User'), 'Gitee 已登录')
+  assert.ok(text2.includes(ZH.loadingRepos), '切到 Gitee 后仓库列表重新加载')
+  assert.ok(!text2.includes(repo().fullName), 'GitHub 的仓库不应出现在 Gitee 下')
+})
+
+/** 可执行的 run（与 SettingsPage 的 run 同约定）：记下 busy 标签，真正跑 job，失败时把原因交给 setNotice 并返回 null。 */
+function realRun(labels, setNotice = noop) {
+  return async (label, job) => { labels.push(label); try { return await job() } catch (e) { setNotice({ kind: 'err', text: String(e && e.message || e) }); return null } }
+}
+/** fetch 桩：记录请求，按 URL 给出最小可用的响应（只覆盖登录相关的几个接口）；fail 里登记的接口片段按给定状态 / 响应失败。 */
+function stubFetch() {
+  const orig = globalThis.fetch
+  const calls = []
+  const f = {
+    calls,
+    fail: {}, // { [url 片段]: { status, body } }
+    restore: () => { globalThis.fetch = orig },
+  }
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = String(url)
+    calls.push({ url: u, method: opts.method || 'GET', body: typeof opts.body === 'string' && /json/.test(String((opts.headers || {})['content-type'] || '')) ? JSON.parse(opts.body) : undefined })
+    const key = Object.keys(f.fail).find((k) => u.includes(k))
+    if (key) return { ok: false, status: f.fail[key].status, headers: { get: () => null }, json: async () => f.fail[key].body }
+    let body = {}
+    if (u.includes('/oauth/begin')) body = { ok: true, authorizeUrl: 'https://gitee.com/oauth/authorize?client_id=x&state=s-1' }
+    if (u.includes('/oauth/status')) body = { authorized: false, flow: { phase: 'pending' } }
+    if (u.includes('/oauth/callback')) body = { ok: true, provider: 'gitee', phase: 'authorized' }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => body }
+  }
+  return f
+}
+const tick = () => new Promise((r) => setImmediate(r))
+const buttonOf = (tree, label) => findNodes(tree, (n) => n.type === 'button' && textsOf(n).join('') === label)[0]
+const pendingGitee = () => status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: { appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: false, secretConfigured: true, callbackUrl: 'http://127.0.0.1:53198/oauth/callback/gitee', flow: { phase: 'pending' } } })
+const PASTED = 'http://127.0.0.1:53198/oauth/callback/gitee?code=c-1&state=s-1'
+
+test('Gitee 等待态：浏览器到不了回调地址（dsh 在另一台机器、经反向代理访问）——说明回调页「无法访问」是正常的，并可把回调地址粘贴回来点「完成登录」/ 回车提交到 POST /oauth/callback', async () => {
+  const f = stubFetch()
+  try {
+    const s = pendingGitee()
+    // 本机（回环地址）打开：绿色提示 + 手动完成入口（还没粘贴内容时按钮禁用）
+    const local = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    const localText = assertClean(local, 'gitee pending (local)').texts.join(' ')
+    for (const k of [ZH.loggingIn, ZH.loopbackHint, ZH.manualCallbackHint, ZH.completeLogin]) assert.ok(localText.includes(k), `等待态应包含「${k}」`)
+    assert.ok(!localText.includes(ZH.loopbackHintRemote), '本机打开时不按「远程」提示')
+    assert.equal(buttonOf(local, ZH.completeLogin).props.disabled, true, '还没粘贴内容时「完成登录」禁用')
+    assert.ok(json(local).includes(ZH.manualCallbackPlaceholder))
+
+    // 经域名 / 反向代理打开：明确说明回调地址指向的是浏览器那台电脑、「无法访问」是正常的
+    fakeWindow.location = { hostname: 'dsh.example.com', origin: 'https://dsh.example.com' }
+    const remote = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    const remoteText = assertClean(remote, 'gitee pending (remote)').texts.join(' ')
+    assert.ok(remoteText.includes(ZH.loopbackHintRemote.replace('{origin}', 'https://dsh.example.com')), '远程打开时应说明回调地址到不了 dsh')
+    assert.ok(!remoteText.includes(ZH.loopbackHint), '远程打开时不再说「已在本机等待…会自动登录」')
+    for (const k of [ZH.manualCallbackHint, ZH.completeLogin]) assert.ok(remoteText.includes(k), `远程打开时更要有手动完成入口「${k}」`)
+    delete fakeWindow.location
+
+    // 粘贴回调地址 → 点「完成登录」/ 在输入框回车 → POST /oauth/callback?provider=gitee，body 里是粘贴的原文
+    const labels = []
+    const m = mount('SyncCard', { ...base, run: realRun(labels), status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'OAuthLogin:5': PASTED })
+    try {
+      const click = buttonOf(m.tree, ZH.completeLogin)
+      assert.equal(click.props.disabled, false, '粘贴后可点')
+      let from = f.calls.length
+      click.props.onClick()
+      await tick(); await tick()
+      const post = f.calls.slice(from).find((c) => c.url.includes('/oauth/callback'))
+      assert.deepEqual(post && [post.method, post.url, post.body], ['POST', '/dsh-mm-config/api/oauth/callback?provider=gitee', { callback: PASTED }], '点击后把粘贴的回调地址交给宿主')
+      assert.deepEqual(labels, ['oauth-complete'])
+      // 回车同样提交；其它按键不提交
+      const input = findNodes(m.tree, (n) => n.type === 'input' && n.props.placeholder === ZH.manualCallbackPlaceholder)[0]
+      from = f.calls.length
+      input.props.onKeyDown({ key: 'Enter', preventDefault() {} })
+      await tick(); await tick()
+      assert.equal(f.calls.slice(from).filter((c) => c.url.includes('/oauth/callback')).length, 1, '回车也会提交')
+      input.props.onKeyDown({ key: 'a', preventDefault() {} })
+      await tick()
+      assert.equal(f.calls.filter((c) => c.url.includes('/oauth/callback')).length, 2, '其它按键不提交')
+      // 宿主完成登录 → 输入框清空（账号行随后由 run 里的 refresh 切到「已登录」）
+      assert.equal(buttonOf(m.render(), ZH.completeLogin).props.disabled, true)
+    } finally { m.unmount() }
+
+    // 宿主拒绝（比如 state 不一致）：原因显示在提示条上，等待态与输入内容都保留——换新的回调地址即可重试
+    f.fail['/oauth/callback'] = { status: 400, body: { error: '这个回调不属于当前这次登录（state 不一致）' } }
+    const notices = []
+    const m2 = mount('SyncCard', { ...base, run: realRun([], (n) => notices.push(n)), status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'OAuthLogin:5': PASTED })
+    try {
+      buttonOf(m2.tree, ZH.completeLogin).props.onClick()
+      await tick(); await tick()
+      assert.deepEqual(notices.map((n) => `${n.kind}:${n.text}`), ['err:这个回调不属于当前这次登录（state 不一致）'], '宿主拒绝的原因显示在提示条上')
+      const again = m2.render()
+      const againText = assertClean(again, 'gitee pending after rejected').texts.join(' ')
+      assert.ok(againText.includes(ZH.loggingIn) && againText.includes(ZH.completeLogin), '仍处于等待态，可换新的回调地址重试')
+      assert.equal(buttonOf(again, ZH.completeLogin).props.disabled, false, '输入的内容保留')
+      // 宿主还是升级前加载的旧代码（没有这个接口 → 404）：说清楚要重启 dsh，而不是一句「not found」
+      f.fail['/oauth/callback'] = { status: 404, body: { error: 'not found' } }
+      buttonOf(again, ZH.completeLogin).props.onClick()
+      await tick(); await tick()
+      assert.equal(notices.length, 2)
+      assert.deepEqual([notices[1].kind, notices[1].text], ['err', ZH.manualCallbackNeedsRestart])
+    } finally { m2.unmount() }
+  } finally { delete fakeWindow.location; f.restore() }
+})
+
+test('Gitee 等待态（页面刷新后授权页地址会丢）：向宿主取回授权页地址，「打开 Gitee 授权页」按钮恢复；GitHub 走设备码不需要', async () => {
+  const f = stubFetch()
+  try {
+    const s = pendingGitee()
+    const m = mount('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    try {
+      const resume = f.calls.find((c) => c.url === '/dsh-mm-config/api/oauth/begin?provider=gitee&resume=1')
+      assert.deepEqual(resume && [resume.method, resume.body], ['POST', {}], '进行中时向宿主取回授权页地址（resume 不发起新流程）')
+      assert.equal(buttonOf(m.tree, ZH.openGitee), undefined, '取回前没有「打开授权页」按钮')
+      await tick()
+      assert.ok(buttonOf(m.render(), ZH.openGitee), '取回后按钮出现')
+      assert.equal(f.calls.filter((c) => c.url.includes('/oauth/begin')).length, 1, '重渲染不重复请求')
+    } finally { m.unmount() }
+    // GitHub 等待态：设备码就在状态里，不走这条恢复路径
+    const ghPending = status({ github: { ...status().github, authorized: false, flow: { phase: 'pending', userCode: 'ABCD-1234', verificationUri: 'https://github.com/login/device', expiresAt: Date.now() + 600000 } } })
+    const m2 = mount('SyncCard', { ...base, status: ghPending, eff: ghPending.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    try {
+      assert.ok(assertClean(m2.tree, 'github pending').texts.join(' ').includes('ABCD-1234'))
+      assert.equal(f.calls.filter((c) => c.url.includes('resume=1')).length, 1, '只有 Gitee 需要取回授权页地址')
+    } finally { m2.unmount() }
+  } finally { f.restore() }
 })

@@ -35,6 +35,7 @@ DeepSeek Harness（dsh）配置管理插件：配置**备份导出 / 导入**、
 **Gitee 与 GitHub 同一套流程**（登录 → 选仓库 → 场景分支 → 推送 / 恢复），差别只在登录方式：
 
 - Gitee 不支持 Device Flow，走**授权码 + 本机回环回调**：点「登录 Gitee」→ 浏览器打开 Gitee 授权页 → Gitee 回调到 `http://127.0.0.1:53198/oauth/callback/gitee`（**须在 Gitee 应用的「回调地址」里登记为完全一致的值**；浏览器需与 dsh 在同一台机器）→ 插件用 code 换令牌。
+- **浏览器不在 dsh 所在的机器上时（经反向代理 / 端口转发用 web 版）**：回调地址里的 `127.0.0.1:53198` 指向的是浏览器那台电脑，Gitee 的回调到不了 dsh，授权后会落在一个「无法访问」的页面上——这是正常的。按等待态里的提示，把**那个页面地址栏里的完整地址**（或其中的 code）粘贴回设置页，点「完成登录」或回车：插件在宿主里走同一条 state 校验 / 换令牌路径。授权码只能用一次，请尽快粘贴；过期了就点「打开 Gitee 授权页」重新授权，再粘贴新的回调地址。
 - 换令牌与续期都**必须带 Client Secret**：Client ID 内置（可用环境变量 `DSH_MMC_GITEE_CLIENT_ID` 或设置覆盖），**Client Secret 在设置页「应用凭据」里填一次**，只存宿主凭据库（`dsh-mm-config/gitee-secret`），永不进设置 / 备份 / 仓库。
 - Gitee 的 access_token 有效期 1 天，插件用 refresh_token 自动续期（与 GitHub 共用同一套令牌管理：到期前续、401 续期重试、续不了作废）。
 - 应用后台需勾选 `user_info`、`projects` 两个权限；git 走 HTTPS，用户名 `oauth2`。

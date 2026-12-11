@@ -1283,6 +1283,12 @@ module.exports = {
           if (req.method === 'POST' && path === P + '/oauth/begin') {
             try {
               const app = resolveClientId(currentSettings(), provider)
+              // resume=1：只取回进行中流程的授权页地址（设置页刷新后「打开授权页」按钮靠它恢复），不发起新流程
+              if (q.get('resume') === '1') {
+                const flow = flowFor(provider)
+                sendJson(res, 200, { ok: true, provider, ...(typeof flow.resume === 'function' ? flow.resume() : flow.status()) })
+                return
+              }
               if (!app.clientId) throw new Error(`未配置 ${oauth.providerOf(provider).label} 应用的 Client ID（内置常量为空，且未设置环境变量）`)
               if (provider === 'gitee' && !(await giteeSecret())) throw new Error('尚未填写 Gitee 应用的 Client Secret（换令牌与续期都必须带它），请先在下方填写')
               const result = await flowFor(provider).begin(app.clientId)
@@ -1307,6 +1313,19 @@ module.exports = {
           if (req.method === 'POST' && path === P + '/oauth/cancel') {
             flowFor(provider).cancel()
             sendJson(res, 200, { ok: true })
+            return
+          }
+
+          // 手动完成 Gitee 登录：浏览器打不开回环回调地址时（dsh 在另一台机器 / 容器里，经反向代理或端口转发访问，
+          // Gitee 回调的 127.0.0.1:53198 指向的是浏览器那台电脑），用户把授权后跳转到的完整回调地址粘贴回设置页，
+          // 由界面转交到这里——与回环回调同一条 state 校验 / 换令牌 / 落库路径
+          if (req.method === 'POST' && path === P + '/oauth/callback') {
+            try {
+              const flow = flowFor(provider)
+              if (typeof flow.completeManually !== 'function') throw new Error(`只有 Gitee 登录需要回调（${oauth.providerOf(provider).label} 走设备码）`)
+              const body = await readJsonBody(req)
+              sendJson(res, 200, { ok: true, provider, ...(await flow.completeManually(body)) })
+            } catch (e) { fail(e) }
             return
           }
 

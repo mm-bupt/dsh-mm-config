@@ -17,6 +17,7 @@ const require = createRequire(import.meta.url)
 const O = require('../src/oauth.js')
 const G = require('../src/git.js')
 const GITEE = require('../src/gitee-app.js')
+const APP = require('../src/github-app.js')
 const plugin = require('../src/index.js')
 
 // ── fetch mock ──────────────────────────────────────────────────────────────
@@ -147,6 +148,76 @@ test('oauth：回环回调登录——begin 起本机服务并给出授权页地
   await assert.rejects(() => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: port2, path: '/', agent: false }, (res) => resolve(res)).on('error', reject)), /ECONNREFUSED/)
 })
 
+test('oauth：手动完成登录——浏览器到不了回环地址（dsh 在另一台机器）时把回调地址粘贴回来；完整地址 / query 串 / 单独的 code 都认；state 不符或换取失败不作废进行中的流程', async (t) => {
+  // 解析：完整地址（前后夹着别的文字也行）/ query 串 / 单独的 code / 拒绝授权 / 什么都没有
+  const cb = 'http://127.0.0.1:53198/oauth/callback/gitee?code=7fb3ab&state=8ba6'
+  assert.deepEqual(O.parseGiteeCallback({ callback: cb }), { code: '7fb3ab', state: '8ba6', error: '', errorDescription: '' })
+  assert.deepEqual(O.parseGiteeCallback({ callback: ` 无法访问此网站\n${cb}\n请检查输入` }), { code: '7fb3ab', state: '8ba6', error: '', errorDescription: '' }, '地址夹在报错文字里也能取到')
+  assert.deepEqual(O.parseGiteeCallback({ callback: 'code=7fb3ab&state=8ba6' }), { code: '7fb3ab', state: '8ba6', error: '', errorDescription: '' }, '只有 query 串')
+  assert.deepEqual(O.parseGiteeCallback({ callback: '?code=7fb3ab&state=8ba6' }), { code: '7fb3ab', state: '8ba6', error: '', errorDescription: '' })
+  assert.deepEqual(O.parseGiteeCallback({ callback: 'http://127.0.0.1:53198/oauth/callback/gitee?error=access_denied&error_description=user%20denied' }), { code: '', state: '', error: 'access_denied', errorDescription: 'user denied' })
+  assert.deepEqual(O.parseGiteeCallback({ callback: '7fb35df3acf1bdd0bd8c40ae7e605359' }), { code: '7fb35df3acf1bdd0bd8c40ae7e605359', state: '', error: '', errorDescription: '' }, '单独的 code：不校验 state')
+  assert.deepEqual(O.parseGiteeCallback({ code: 'c-1', state: 's-1' }), { code: 'c-1', state: 's-1', error: '', errorDescription: '' }, '界面直接给 code / state')
+  assert.equal(O.parseGiteeCallback({ callback: '随便一段话' }).code, '')
+  assert.equal(O.parseGiteeCallback({}).code, '')
+  assert.equal(O.parseGiteeCallback(null).code, '', '请求体不是对象时按空处理')
+  assert.equal(O.parseGiteeCallback(['x']).code, '')
+
+  // 换取：第 1 次 Gitee 拒绝（比如授权码已用过），第 2 次成功
+  const replies = [
+    { status: 400, body: { error: 'invalid_grant', error_description: '授权码已使用' } },
+    { status: 200, body: { access_token: 'gt-1', expires_in: 86400, refresh_token: 'gr-1' } },
+  ]
+  const m = mockFetch(({ url }) => url === GITEE.TOKEN_URL
+    ? replies.shift()
+    : url === GITEE.API_BASE + '/user' ? { status: 200, body: { login: 'octo', name: 'Octo', avatar_url: '' } } : { status: 500, body: {} })
+  t.after(() => m.restore())
+  const saved = []
+  const flow = O.createLoopbackFlow({
+    port: 0, clientId: 'cid', clientSecret: CLIENT_SECRET, scope: GITEE.SCOPE, random: () => crypto.randomBytes(16),
+    onToken: async (p) => { saved.push(p) },
+  })
+  t.after(() => flow.close())
+
+  // 没有进行中的登录 / 没有进行中的流程时 resume 等价于 status
+  await assert.rejects(() => flow.completeManually({ callback: cb }), /没有进行中的 Gitee 登录/)
+  assert.deepEqual(flow.resume(), { phase: 'idle' })
+
+  const r = await flow.begin()
+  const state = new URL(r.authorizeUrl).searchParams.get('state')
+  assert.deepEqual(flow.resume(), { phase: 'pending', authorizeUrl: r.authorizeUrl, already: true }, 'resume 取回同一个授权页地址')
+  assert.equal((await flow.begin()).authorizeUrl, r.authorizeUrl, 'resume / 再次 begin 都不发起第二次流程')
+
+  // state 不符（上一次登录留下的地址）→ 拒绝，但流程还在进行
+  await assert.rejects(() => flow.completeManually({ callback: `http://127.0.0.1:53198/oauth/callback/gitee?code=old&state=stale` }), /不属于当前这次登录/)
+  assert.equal(flow.status().phase, 'pending')
+  // 用户在 Gitee 上拒绝了授权 → 把原因带回来，流程仍在进行
+  await assert.rejects(() => flow.completeManually({ callback: 'http://127.0.0.1:53198/oauth/callback/gitee?error=access_denied&error_description=%E7%94%A8%E6%88%B7%E6%8B%92%E7%BB%9D' }), /Gitee 授权被拒绝：用户拒绝/)
+  assert.equal(flow.status().phase, 'pending')
+  assert.equal(saved.length, 0)
+  // 没找到 code
+  await assert.rejects(() => flow.completeManually({ callback: '随便一段话' }), /没有找到 code/)
+  // Gitee 拒绝换取（授权码已用过）→ 报出原因，流程不作废：换一个新的 code 重试即可
+  await assert.rejects(() => flow.completeManually({ callback: `http://127.0.0.1:53198/oauth/callback/gitee?code=used&state=${state}` }), /Gitee 拒绝了授权码换取.*授权码已使用/)
+  assert.equal(flow.status().phase, 'pending', '换取失败不作废进行中的流程')
+  assert.equal(saved.length, 0)
+  // 用新的 code（只粘贴了 code，不带 state）→ 成功：换令牌时带的仍是发起时的 redirect_uri
+  const done = await flow.completeManually({ callback: 'c-fresh-0123456789abcdef' })
+  assert.equal(done.phase, 'authorized')
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].accessToken, 'gt-1')
+  assert.equal(saved[0].provider, 'gitee')
+  assert.equal(saved[0].user.login, 'octo')
+  const exchange = m.calls.filter((c) => c.url === GITEE.TOKEN_URL)
+  assert.deepEqual(exchange.map((c) => [c.form.code, c.form.client_secret, c.form.redirect_uri]),
+    [['used', CLIENT_SECRET, `http://127.0.0.1:${r.port}${GITEE.LOOPBACK_PATH}`], ['c-fresh-0123456789abcdef', CLIENT_SECRET, `http://127.0.0.1:${r.port}${GITEE.LOOPBACK_PATH}`]])
+  assert.ok(!JSON.stringify(saved).includes(CLIENT_SECRET), 'secret 不进 payload')
+  // 完成后回环服务已关闭；再交一次回调没有流程可用了
+  await assert.rejects(() => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: r.port, path: '/', agent: false }, (res) => resolve(res)).on('error', reject)), /ECONNREFUSED/)
+  await assert.rejects(() => flow.completeManually({ callback: cb }), /没有进行中的 Gitee 登录/)
+  assert.equal(flow.resume().phase, 'authorized')
+})
+
 // ── 插件 HTTP 层 ─────────────────────────────────────────────────────────────
 
 function fakeCreds() {
@@ -263,4 +334,61 @@ test('插件：Gitee 登录走回环回调（未填 Secret 时拒绝；填后 be
   assert.equal(r.status, 200)
   r = await call(h.handler(), 'GET', P + '/oauth/status?provider=gitee')
   assert.equal(r.json.authorized, false)
+})
+
+test('插件：浏览器到不了回环地址时手动完成 Gitee 登录——POST /oauth/callback 收下粘贴的回调地址后即为已登录；resume=1 只取回授权页地址；GitHub 不走回调', async (t) => {
+  const prevHome = process.env.DSH_HOME
+  const home = mkdtempSync(join(tmpdir(), 'dmmc-gitee-manual-'))
+  process.env.DSH_HOME = home
+  const creds = fakeCreds()
+  const h = makeCtx(creds)
+  plugin.apply(h.ctx, { config: {} })
+  t.after(() => { h.dispose(); if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome; rmSync(home, { recursive: true, force: true }) })
+
+  // 没有进行中的登录
+  let r = await call(h.handler(), 'POST', P + '/oauth/callback?provider=gitee', { callback: 'http://127.0.0.1:53198/oauth/callback/gitee?code=c-1&state=s-1' })
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /没有进行中的 Gitee 登录/)
+  // GitHub 走设备码，不需要回调
+  r = await call(h.handler(), 'POST', P + '/oauth/callback?provider=github', { callback: 'x' })
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /只有 Gitee 登录需要回调/)
+
+  await call(h.handler(), 'PUT', P + '/oauth/gitee/secret', { secret: CLIENT_SECRET })
+  const m = mockFetch(({ url }) => url === GITEE.TOKEN_URL
+    ? { status: 200, body: { access_token: 'gt-1', expires_in: 86400, refresh_token: 'gr-1' } }
+    : url.startsWith(GITEE.API_BASE) ? { status: 200, body: url.endsWith('/user') ? { login: 'octo', name: 'Octo', avatar_url: '' } : [] } : { status: 500, body: {} })
+  t.after(() => m.restore())
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=gitee')
+  assert.equal(r.status, 200, r.text)
+  const authorizeUrl = r.json.authorizeUrl
+  const state = new URL(authorizeUrl).searchParams.get('state')
+
+  // 页面刷新后：resume 只取回同一个授权页地址，不发起第二次流程
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=gitee&resume=1')
+  assert.equal(r.status, 200, r.text)
+  assert.deepEqual([r.json.already, r.json.phase, r.json.authorizeUrl], [true, 'pending', authorizeUrl])
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=github&resume=1')
+  assert.deepEqual([r.json.provider, r.json.phase], ['github', 'idle'], 'GitHub 没有 resume：等价于 status，不去申请设备码')
+  assert.ok(!m.calls.some((c) => c.url === APP.DEVICE_CODE_URL))
+
+  // state 不符（多半是上一次登录留下的地址）→ 拒绝，流程仍在进行
+  r = await call(h.handler(), 'POST', P + '/oauth/callback?provider=gitee', { callback: 'http://127.0.0.1:53198/oauth/callback/gitee?code=old&state=stale' })
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /不属于当前这次登录/)
+  r = await call(h.handler(), 'GET', P + '/oauth/status?provider=gitee')
+  assert.equal(r.json.flow.phase, 'pending')
+
+  // 用户从「无法访问」的那个页面复制来的完整地址 → 已登录
+  r = await call(h.handler(), 'POST', P + '/oauth/callback?provider=gitee', { callback: `http://127.0.0.1:53198/oauth/callback/gitee?code=c-1&state=${state}` })
+  assert.equal(r.status, 200, r.text)
+  assert.deepEqual([r.json.ok, r.json.provider, r.json.phase], [true, 'gitee', 'authorized'])
+  r = await call(h.handler(), 'GET', P + '/oauth/status?provider=gitee')
+  assert.equal(r.json.authorized, true)
+  assert.equal(r.json.user.login, 'octo')
+  assert.equal(r.json.flow.phase, 'authorized')
+  const exchange = m.calls.find((c) => c.url === GITEE.TOKEN_URL)
+  assert.deepEqual([exchange.form.code, exchange.form.client_secret, exchange.form.redirect_uri], ['c-1', CLIENT_SECRET, 'http://127.0.0.1:53198/oauth/callback/gitee'])
+  // 手动完成同样会关掉回环服务（端口释放）
+  await assert.rejects(() => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: 53198, path: '/', agent: false }, (res) => resolve(res)).on('error', reject)), /ECONNREFUSED/)
 })
