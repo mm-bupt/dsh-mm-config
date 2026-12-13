@@ -11,8 +11,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { EventEmitter } from 'node:events'
-import net from 'node:net'
-import http from 'node:http'
 
 const require = createRequire(import.meta.url)
 const G = require('../src/git.js')
@@ -320,41 +318,7 @@ function fakeGit(t) {
   return (args, authEnv) => G.gitExec(bin, args, undefined, authEnv).then((out) => out.trim().split(/\r?\n/).join(' '))
 }
 
-// ── 远端可达性预检 ───────────────────────────────────────────────────────────
-
-test('git：远端可达性预检——解析 host:port；连不上快速报可操作的错；file:// 不预检；能连上则放行', async (t) => {
-  assert.deepEqual(G.netTargetOf('https://github.com/a/b.git'), { host: 'github.com', port: 443, secure: true })
-  assert.deepEqual(G.netTargetOf('http://127.0.0.1:3000/a.git'), { host: '127.0.0.1', port: 3000, secure: false })
-  assert.deepEqual(G.netTargetOf('http://[::1]:8080/a.git'), { host: '::1', port: 8080, secure: false })
-  assert.equal(G.netTargetOf('file:///tmp/x.git'), null)
-  assert.equal(G.netTargetOf('not a url'), null)
-  await G.assertRemoteReachable('file:///tmp/x.git') // 不抛
-
-  // 127.0.0.1:1 没人监听 → 连接被拒 → 立刻失败，而不是等 git 挂两分钟
-  const started = Date.now()
-  await assert.rejects(() => G.assertRemoteReachable('http://127.0.0.1:1/x.git'), (e) =>
-    e.code === 'REMOTE_UNREACHABLE' && e.status === 502 && /127\.0\.0\.1:1/.test(e.message) && /代理/.test(e.message))
-  assert.ok(Date.now() - started < 8000, '预检应在超时窗口内结束')
-
-  // 能真正收到 HTTP 响应才算通（TCP 通但数据被丢的地址要排除），并把探通的地址固定给随后的 git 命令（http.curloptResolve）
-  const server = http.createServer((req, res) => { res.statusCode = 204; res.end() })
-  await new Promise((r) => server.listen(0, '127.0.0.1', r))
-  t.after(() => new Promise((r) => server.close(r)))
-  const { port } = server.address()
-  await G.assertRemoteReachable(`http://127.0.0.1:${port}/a.git`)
-  const git = fakeGit(t)
-  const argv = await git(['fetch', 'origin'])
-  assert.ok(argv.includes(`-c http.curloptResolve=127.0.0.1:${port}:127.0.0.1`), '应把探通地址固定给 git：' + argv)
-  // 非网络远端：不带固定地址
-  await G.assertRemoteReachable('file:///tmp/x.git')
-  assert.ok(!(await git(['fetch', 'origin'])).includes('curloptResolve'))
-  // git 走代理（环境变量）时：不直连预检也不固定地址——否则直连被拦的用户配了代理也会被预检拦下
-  const prevProxy = process.env.https_proxy
-  process.env.https_proxy = 'http://127.0.0.1:7890'
-  t.after(() => { if (prevProxy === undefined) delete process.env.https_proxy; else process.env.https_proxy = prevProxy })
-  await G.assertRemoteReachable('http://127.0.0.1:1/x.git')
-  assert.ok(!(await git(['fetch', 'origin'])).includes('curloptResolve'), '走代理时不固定地址')
-})
+// ── 远端直连失败 ────────────────────────────────────────────────────────────
 
 test('git：ensureRepo 对连接失败直接抛出（只有「远端分支不存在」才降级继续）', { skip: process.platform === 'win32' }, async (t) => {
   const base = mkdtempSync(join(tmpdir(), 'dmmc-unreach-'))
@@ -454,7 +418,7 @@ test('插件：旧令牌失效 → 仓库列表 401 + GITHUB_UNAUTHORIZED、记�
   assert.equal(gh.refreshCalls(), 0)
 })
 
-test('插件：远端不可达 → 同步检查几秒内返回 502 REMOTE_UNREACHABLE 并给出代理提示，而不是挂到 git 超时', async (t) => {
+test('插件：远端不可达 → 同步检查直接返回 git 自己的连接失败报错，而不是挂到 git 超时', async (t) => {
   const prevHome = process.env.DSH_HOME
   const home = mkdtempSync(join(tmpdir(), 'dmmc-unreach-api-'))
   delete process.env.DSH_HOME
@@ -467,13 +431,11 @@ test('插件：远端不可达 → 同步检查几秒内返回 502 REMOTE_UNREAC
   assert.equal(r.status, 200, r.text)
   const started = Date.now()
   r = await call(h.handler(), 'POST', '/dsh-mm-config/api/sync/check')
-  assert.equal(r.status, 502, r.text)
-  assert.equal(r.json.code, 'REMOTE_UNREACHABLE')
-  assert.match(r.json.error, /127\.0\.0\.1:1/)
-  assert.match(r.json.error, /http\.proxy/)
-  assert.ok(Date.now() - started < 8000, '应在预检超时窗口内失败')
+  assert.notEqual(r.status, 200, r.text)
+  assert.match(r.json.error, /git (fetch|clone)/, '报错来自 git 直连失败本身：' + r.json.error)
+  assert.ok(Date.now() - started < 60000, '直连失败应尽快返回，而不是挂到传输超时')
 })
 
-test('git：execFile 超时中止归类为 GIT_TIMEOUT（上层按网络故障换地址重试），而不是一句含糊的 Command failed', { skip: process.platform === 'win32' }, async () => {
+test('git：execFile 超时中止归类为 GIT_TIMEOUT（上层按网络故障明确报错），而不是一句含糊的 Command failed', { skip: process.platform === 'win32' }, async () => {
   await assert.rejects(() => G.gitExec('sleep', ['5'], undefined, undefined, 300), (e) => e.code === 'GIT_TIMEOUT' && /超时中止（0 秒内未完成）/.test(e.message))
 })

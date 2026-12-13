@@ -18,11 +18,14 @@
 const APP = require('./github-app.js')
 const GITEE = require('./gitee-app.js')
 const http = require('node:http')
+const https = require('node:https')
+const tls = require('node:tls')
+const net = require('node:net')
 const crypto = require('node:crypto')
 
 /**
  * 托管方差异：GitHub 走 Device Flow（无 secret），Gitee 只有授权码模式（需 secret + 本机回环回调）。
- * 令牌续期 / 仓库 REST / git 同步的逻辑两边完全一样（createTokenManager、场景分支等）。
+ * 令牌续期 / 仓库 REST / git 同步的逻辑两边完全一样（createTokenManager、分支同步等）。
  */
 const PROVIDERS = {
   github: {
@@ -246,6 +249,351 @@ async function refreshAccessToken(clientId, refreshToken) {
   throw new Error(describeError(status, body, '').replace('GitHub HTTP ', 'GitHub 续期失败（HTTP ') + ')')
 }
 
+// ── Gitee：中转服务单点登录（Connect Server，Bearer Token 鉴权）────────────
+
+/** 规范化中转服务地址（须为 http(s)://，去掉末尾斜杠）。 */
+function normalizeConnectUrl(raw) {
+  const s = String(raw || '').trim()
+  if (!s) return ''
+  let u
+  try { u = new URL(s) } catch { throw new Error('中转服务地址格式非法（须为 http:// 或 https:// 开头）') }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error('中转服务地址只支持 http:// 或 https://')
+  u.search = ''
+  u.hash = ''
+  return u.toString().replace(/\/+$/, '')
+}
+
+function isTlsCertError(e) {
+  const code = String((e && (e.code || (e.cause && e.cause.code))) || '')
+  const msg = String((e && e.message) || '') + ' ' + String((e && e.cause && e.cause.message) || '')
+  return /DEPTH_ZERO_SELF_SIGNED_CERT|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_VERIFY_LEAF_SIGNATURE|ERR_TLS_CERT_ALTNAME_INVALID|CERT_HAS_EXPIRED|CERT_PIN_MISMATCH|self[- ]signed certificate|unable to verify the first certificate/i.test(code + ' ' + msg)
+}
+
+function normalizeFingerprint(fp) {
+  return String(fp || '').trim().toUpperCase().replace(/[^0-9A-F]/g, '')
+}
+
+/**
+ * 使用自定义 https.Agent 发起 HTTPS 请求：在发送任何 HTTP 请求头（含 Bearer Token）之前，
+ * 必须先通过标准 CA 校验或匹配固定的 certSha256 指纹（或显式 insecureTls）。
+ */
+function httpsConnectRequest(url, { method, headers, payload, timeoutMs, insecureTls = false, certSha256 = '' }) {
+  const u = new URL(url)
+  const expectedFp = normalizeFingerprint(certSha256)
+  const reqHeaders = { ...headers, ...(payload !== undefined ? { 'content-length': String(Buffer.byteLength(payload)) } : {}) }
+  return new Promise((resolve, reject) => {
+    const agent = new https.Agent({ keepAlive: false })
+    agent.createConnection = (opts, oncreate) => {
+      const port = Number(u.port) || 443
+      const isIp = net.isIP(u.hostname) !== 0
+      const sock = tls.connect({
+        host: u.hostname,
+        port,
+        ...(isIp ? {} : { servername: u.hostname }),
+        rejectUnauthorized: false,
+      })
+      let done = false
+      const finish = (err, s) => { if (!done) { done = true; oncreate(err, s) } }
+      sock.setTimeout(timeoutMs, () => {
+        const err = new Error('timeout')
+        err.name = 'TimeoutError'
+        sock.destroy(err)
+        finish(err)
+      })
+      sock.once('error', (e) => finish(e))
+      sock.once('secureConnect', () => {
+        sock.setTimeout(0)
+        if (insecureTls || sock.authorized) { finish(null, sock); return }
+        const peer = typeof sock.getPeerCertificate === 'function' ? sock.getPeerCertificate() : null
+        const actual = normalizeFingerprint(peer && peer.fingerprint256)
+        if (expectedFp && actual && actual === expectedFp) { finish(null, sock); return }
+        const err = new Error('TLS certificate mismatch')
+        err.code = 'CERT_PIN_MISMATCH'
+        sock.destroy(err)
+        finish(err)
+      })
+    }
+    const req = https.request({
+      protocol: u.protocol,
+      hostname: u.hostname,
+      port: Number(u.port) || 443,
+      path: u.pathname + u.search,
+      method,
+      headers: reqHeaders,
+      agent,
+      timeout: timeoutMs,
+    }, (res) => {
+      const chunks = []
+      res.on('data', (c) => chunks.push(c))
+      res.on('end', () => { agent.destroy(); resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString('utf8') }) })
+    })
+    req.on('timeout', () => { const err = new Error('timeout'); err.name = 'TimeoutError'; req.destroy(err) })
+    req.on('error', (e) => { agent.destroy(); reject(e) })
+    if (payload !== undefined) req.write(payload)
+    req.end()
+  })
+}
+
+/**
+ * 请求 Gitee 中转服务（带 Bearer Token）。
+ * 优先走全局 fetch（严格校验 HTTPS 证书）；若为内置自签证书且配置了 certSha256 指纹固定，
+ * 仅在 TLS 证书校验失败时回退到指纹固定校验（发送任何请求头前先验指纹），绝不修改全局 TLS 设置。
+ */
+async function connectRequest(url, { method = 'GET', token, body, insecureTls = false, certSha256 = '', timeoutMs = TIMEOUT_MS } = {}) {
+  const headers = {
+    accept: 'application/json',
+    'user-agent': 'dsh-mm-config',
+    ...(token ? { authorization: `Bearer ${token}` } : {}),
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+  }
+  const payload = body !== undefined ? JSON.stringify(body) : undefined
+
+  const wrapNetErr = (e) => {
+    const err = new Error(isTimeout(e)
+      ? `应用服务器不可连（连接超时 ${Math.round(timeoutMs / 1000)} 秒）`
+      : '应用服务器不可连')
+    err.code = 'CONNECT_UNREACHABLE'
+    err.cause = e
+    return err
+  }
+
+  let status = 0
+  let text = ''
+  if (insecureTls && /^https:/i.test(url)) {
+    try {
+      const r = await httpsConnectRequest(url, { method, headers, payload, timeoutMs, insecureTls: true })
+      status = r.status; text = r.text
+    } catch (e) { throw wrapNetErr(e) }
+  } else {
+    const signalOpt = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? { signal: AbortSignal.timeout(timeoutMs) } : {}
+    try {
+      const res = await fetch(url, { method, redirect: 'follow', headers, body: payload, ...signalOpt })
+      status = res.status
+      text = await res.text()
+    } catch (e) {
+      if (certSha256 && /^https:/i.test(url) && isTlsCertError(e)) {
+        try {
+          const r = await httpsConnectRequest(url, { method, headers, payload, timeoutMs, certSha256 })
+          status = r.status; text = r.text
+        } catch (e2) { throw wrapNetErr(e2) }
+      } else {
+        throw wrapNetErr(e)
+      }
+    }
+  }
+
+  let json = null
+  try { json = text ? JSON.parse(text) : null } catch { json = null }
+  return { status, ok: status >= 200 && status < 300, body: json, text }
+}
+
+function describeConnectError(status, body, text) {
+  const msg = body && (body.error_description || body.error || body.message)
+  if (status === 401) return msg || '中转服务鉴权失败（Token 无效或已过期），请检查 Token 配置'
+  return `应用服务器响应异常（HTTP ${status}）：${msg || String(text || '').slice(0, 200)}`
+}
+
+/**
+ * 自动探测应用服务器是否可达（GET /healthz，无需 Token）。永不抛出。
+ * 首次连不上时不立即判不可连，而在 timeoutMs（默认 6 秒）窗口内自动重试：
+ * 期间连上立刻返回 reachable:true；满 6 秒超时仍不可连时，才返回 reachable:false 与「应用服务器不可连」。
+ */
+async function probeGiteeConnect({ connectUrl, insecureTls = false, certSha256 = '', timeoutMs = GITEE.CONNECT_PROBE_TIMEOUT_MS || 6000, retryDelayMs = 1000 }) {
+  let base = ''
+  try { base = normalizeConnectUrl(connectUrl) } catch { return { reachable: false, version: '', checkedAt: Date.now(), error: '应用服务器不可连' } }
+  if (!base) return { reachable: false, version: '', checkedAt: Date.now(), error: '应用服务器不可连' }
+
+  const deadline = Date.now() + Math.max(0, Number(timeoutMs) || 0)
+  const retryGap = Math.max(20, Number(retryDelayMs) || 1000)
+  while (true) {
+    const remaining = deadline - Date.now()
+    const attemptTimeout = Math.max(500, remaining)
+    try {
+      const { ok, body } = await connectRequest(`${base}/healthz`, { method: 'GET', insecureTls, certSha256, timeoutMs: attemptTimeout })
+      if (ok && body && body.ok === true) {
+        return { reachable: true, version: String(body.version || ''), checkedAt: Date.now(), error: null }
+      }
+    } catch { /* 重试直至满超时窗口 */ }
+    const left = deadline - Date.now()
+    if (left <= 0) break
+    await new Promise((r) => setTimeout(r, Math.min(retryGap, left)))
+  }
+  return { reachable: false, version: '', checkedAt: Date.now(), error: '应用服务器不可连' }
+}
+
+/** 校验中转服务连通性、Bearer Token 有效性及服务端 Gitee 应用是否已就绪。 */
+async function verifyGiteeConnect({ connectUrl, connectToken, insecureTls = false, certSha256 = '' }) {
+  const base = normalizeConnectUrl(connectUrl)
+  if (!base) throw new Error('应用服务器不可连')
+  if (!connectToken) throw new Error('尚未填写鉴权 Token')
+  const { status, ok, body, text } = await connectRequest(`${base}/api/client/verify`, { method: 'GET', token: connectToken, insecureTls, certSha256 })
+  if (!ok || !body || body.ok !== true) throw new Error(describeConnectError(status, body, text))
+  return {
+    ok: true,
+    tokenId: body.tokenId || '',
+    tokenName: body.tokenName || '',
+    giteeConfigured: body.giteeConfigured === true,
+    callbackUrl: body.callbackUrl || '',
+    version: body.version || '',
+  }
+}
+
+/** 第一步：向中转服务申请一次单点登录会话（插件不接触 client_id / client_secret）。 */
+async function startGiteeConnect({ connectUrl, connectToken, insecureTls = false, certSha256 = '' }) {
+  const base = normalizeConnectUrl(connectUrl)
+  if (!base) throw new Error('应用服务器不可连')
+  if (!connectToken) throw new Error('尚未填写鉴权 Token，请先在下方填写')
+  const { status, ok, body, text } = await connectRequest(`${base}/oauth/gitee/start`, { method: 'POST', token: connectToken, body: {}, insecureTls, certSha256 })
+  if (!ok || !body || !body.authorizeUrl || !body.pollToken) throw new Error(describeConnectError(status, body, text))
+  return {
+    authorizeUrl: String(body.authorizeUrl),
+    pollToken: String(body.pollToken),
+    expiresIn: Number(body.expiresIn) || 600,
+    interval: Math.max(1, Number(body.interval) || 2),
+  }
+}
+
+/** 第二步：轮询中转服务取回授权令牌（读后即焚）。 */
+async function pollGiteeConnect({ connectUrl, connectToken, pollToken, insecureTls = false, certSha256 = '' }) {
+  const base = normalizeConnectUrl(connectUrl)
+  const { status, ok, body, text } = await connectRequest(`${base}/oauth/gitee/poll`, {
+    method: 'POST', token: connectToken, body: { pollToken }, insecureTls, certSha256,
+  })
+  if (status === 401) return { status: 'error', error: describeConnectError(status, body, text) }
+  if (ok && body && body.status === 'ok' && body.access_token) {
+    return { status: 'ok', payload: tokenPayload(body) }
+  }
+  const st = body && body.status
+  if (st === 'pending') return { status: 'pending' }
+  if (st === 'expired') return { status: 'expired', error: body.error || '登录会话已过期，请重新发起登录' }
+  if (st === 'denied') return { status: 'denied', error: body.error || '你拒绝了 Gitee 授权' }
+  return { status: 'error', error: (body && body.error) || describeConnectError(status, body, text) }
+}
+
+/**
+ * 通过中转服务续期 Gitee 令牌：服务端在内部补上 client_id 与 client_secret 转发给 Gitee。
+ * @returns {Promise<{status:'ok', payload:object}|{status:'invalid', error:string}>} 网络/5xx 错误抛出。
+ */
+async function refreshGiteeViaConnect({ connectUrl, connectToken, refreshToken, insecureTls = false, certSha256 = '' }) {
+  const base = normalizeConnectUrl(connectUrl)
+  if (!base || !connectToken) return { status: 'invalid', error: '未配置应用服务器或鉴权 Token，无法续期' }
+  if (!refreshToken) return { status: 'invalid', error: '没有刷新令牌' }
+  const { status, body, text } = await connectRequest(`${base}/oauth/gitee/refresh`, {
+    method: 'POST', token: connectToken, body: { refresh_token: refreshToken }, insecureTls, certSha256,
+  })
+  if (body && body.access_token) {
+    const payload = tokenPayload(body)
+    if (!payload.refreshToken) payload.refreshToken = refreshToken
+    return { status: 'ok', payload }
+  }
+  if (status === 401) return { status: 'invalid', error: describeConnectError(status, body, text) }
+  if (status >= 400 && status < 500 && body && body.error) {
+    return { status: 'invalid', error: `${body.error}（${describeConnectError(status, body, text)}）` }
+  }
+  throw new Error(describeConnectError(status, body, text))
+}
+
+/**
+ * 管理一次一进行的 Gitee 中转单点登录：
+ * begin() 调中转服务 /start → 返回中转域名入口地址（302 重定向到 Gitee）→ 后台轮询 /poll →
+ * 授权完成后读后即焚取回令牌并落库。status() 永不暴露 pollToken。
+ */
+function createGiteeConnectFlow({ connectUrl, connectToken, insecureTls = () => false, certSha256 = () => '', log = () => {}, onToken }) {
+  const urlOf = () => (typeof connectUrl === 'function' ? connectUrl() : connectUrl)
+  const tokenOf = async () => (typeof connectToken === 'function' ? connectToken() : connectToken)
+  const insecureOf = () => !!(typeof insecureTls === 'function' ? insecureTls() : insecureTls)
+  const certOf = () => String((typeof certSha256 === 'function' ? certSha256() : certSha256) || '')
+  let attempt = null // { connectUrl, connectToken, insecureTls, certSha256, authorizeUrl, pollToken, expiresAt, interval, phase, error, timer, inFlight }
+
+  function status() {
+    if (!attempt) return { phase: 'idle', mode: 'connect' }
+    return { phase: attempt.phase, mode: 'connect', expiresAt: attempt.expiresAt || null, error: attempt.error || null }
+  }
+
+  function clearTimer(a) {
+    if (a && a.timer) { clearTimeout(a.timer); a.timer = null }
+  }
+
+  function schedule(a, seconds) {
+    if (attempt !== a || a.phase !== 'pending') return
+    clearTimer(a)
+    a.timer = setTimeout(() => { a.timer = null; void poll(a) }, Math.max(1, seconds) * 1000)
+    if (typeof a.timer.unref === 'function') a.timer.unref()
+  }
+
+  async function poll(a) {
+    if (attempt !== a || a.phase !== 'pending' || a.inFlight) return
+    if (Date.now() > a.expiresAt) { a.phase = 'error'; a.error = 'Gitee 授权等待超时，请重新发起登录'; return }
+    a.inFlight = true
+    let r
+    try {
+      r = await pollGiteeConnect({ connectUrl: a.connectUrl, connectToken: a.connectToken, pollToken: a.pollToken, insecureTls: a.insecureTls, certSha256: a.certSha256 })
+    } catch (e) {
+      log(`gitee connect poll 网络错误，稍后重试: ${e && e.message}`)
+      a.inFlight = false
+      schedule(a, a.interval)
+      return
+    }
+    a.inFlight = false
+    if (attempt !== a || a.phase !== 'pending') return
+    if (r.status === 'ok') {
+      try {
+        const user = await getUser(r.payload.accessToken, 'gitee').catch(() => null)
+        await onToken({ ...r.payload, user, provider: 'gitee', authMode: 'connect', connectUrl: a.connectUrl, obtainedAt: Date.now() })
+        a.phase = 'authorized'
+        a.error = null
+        clearTimer(a)
+      } catch (e) {
+        a.phase = 'error'
+        a.error = `保存登录凭据失败: ${e && e.message || e}`
+      }
+      return
+    }
+    if (r.status === 'pending') { schedule(a, a.interval); return }
+    a.phase = 'error'
+    a.error = r.error || 'Gitee 授权失败'
+    clearTimer(a)
+  }
+
+  async function begin() {
+    if (attempt && attempt.phase === 'pending') return { ...status(), authorizeUrl: attempt.authorizeUrl, already: true }
+    clearTimer(attempt)
+    const base = normalizeConnectUrl(urlOf())
+    const tok = await tokenOf()
+    const insecure = insecureOf()
+    const pin = certOf()
+    const d = await startGiteeConnect({ connectUrl: base, connectToken: tok, insecureTls: insecure, certSha256: pin })
+    attempt = {
+      connectUrl: base,
+      connectToken: tok,
+      insecureTls: insecure,
+      certSha256: pin,
+      authorizeUrl: d.authorizeUrl,
+      pollToken: d.pollToken,
+      expiresAt: Date.now() + d.expiresIn * 1000,
+      interval: d.interval,
+      phase: 'pending',
+      error: null,
+      timer: null,
+      inFlight: false,
+    }
+    schedule(attempt, attempt.interval)
+    return { ...status(), authorizeUrl: attempt.authorizeUrl }
+  }
+
+  function resume() {
+    if (attempt && attempt.phase === 'pending' && attempt.authorizeUrl) {
+      return { ...status(), authorizeUrl: attempt.authorizeUrl, already: true }
+    }
+    return status()
+  }
+
+  function cancel() { clearTimer(attempt); attempt = null }
+  function close() { cancel() }
+
+  return { begin, resume, cancel, status, close }
+}
+
 // ── Gitee：授权码 + 本机回环回调 ─────────────────────────────────────────────
 
 /**
@@ -342,7 +690,7 @@ function createLoopbackFlow({ port = GITEE.LOOPBACK_PORT, path = GITEE.LOOPBACK_
   async function exchangeAndSave(a, code) {
     const payload = await exchangeGiteeCode({ code, clientId: cidOf(), clientSecret: await secretOf(), redirectUri: a.redirectUri })
     const user = await getUser(payload.accessToken, 'gitee').catch(() => null)
-    await onToken({ ...payload, user, provider: 'gitee', clientId: cidOf(), obtainedAt: Date.now() })
+    await onToken({ ...payload, user, provider: 'gitee', authMode: 'direct', clientId: cidOf(), obtainedAt: Date.now() })
     a.phase = 'authorized'
     a.error = null
     close(a) // 授权完成：关掉回环服务与超时计时器
@@ -553,14 +901,27 @@ function createDeviceFlowManager({ log = () => {}, onToken }) {
  *   即 credentials.modifyRecord(key, mutate)
  * @param {(m: string) => void} [deps.log]
  */
-function createTokenManager({ provider = 'github', clientId, clientSecret = async () => '', read, modify, log = () => {} }) {
+function createTokenManager({ provider = 'github', clientId, clientSecret = async () => '', connectOptions = null, read, modify, log = () => {} }) {
   const P = providerOf(provider)
   const tag = P.key // 日志前缀
   /** 提前续期的窗口：容忍本机时钟偏差与一次请求的耗时。 */
   const SKEW_MS = 5 * 60 * 1000
-  /** 各托管方的续期：GitHub 不需要 secret；Gitee 必须带。 */
+  /** 各托管方的续期：GitHub 不需要 secret；Gitee 按令牌/当前模式走中转续期或直连续期。 */
   async function refresh(p) {
-    if (P.key === 'gitee') return refreshGiteeToken({ clientId: p.clientId || clientId(), clientSecret: await clientSecret(), refreshToken: p.refreshToken })
+    if (P.key === 'gitee') {
+      const conn = typeof connectOptions === 'function' ? await connectOptions() : null
+      const useConnect = p.authMode === 'connect' || (!p.authMode && conn && conn.mode === 'connect')
+      if (useConnect && conn) {
+        return refreshGiteeViaConnect({
+          connectUrl: p.connectUrl || conn.connectUrl,
+          connectToken: conn.connectToken,
+          refreshToken: p.refreshToken,
+          insecureTls: conn.insecureTls,
+          certSha256: conn.certSha256,
+        })
+      }
+      return refreshGiteeToken({ clientId: p.clientId || clientId(), clientSecret: await clientSecret(), refreshToken: p.refreshToken })
+    }
     return refreshAccessToken(p.clientId || clientId(), p.refreshToken)
   }
 
@@ -614,8 +975,19 @@ function createTokenManager({ provider = 'github', clientId, clientSecret = asyn
         return invalidRecord(p, r.error)
       }
       outcome = { kind: 'renewed' }
-      // 显式重组：刷新令牌只认本次响应的（旧的已随本次续期作废）；user / clientId 沿用
-      return { kind: 'grant', payload: { user: p.user || null, clientId: p.clientId || clientId(), obtainedAt: Date.now(), ...r.payload } }
+      // 显式重组：刷新令牌只认本次响应的（旧的已随本次续期作废）；user / clientId / Gitee 中转元信息沿用
+      return {
+        kind: 'grant',
+        payload: {
+          user: p.user || null,
+          ...(p.provider ? { provider: p.provider } : {}),
+          ...(p.authMode ? { authMode: p.authMode } : {}),
+          ...(p.connectUrl ? { connectUrl: p.connectUrl } : {}),
+          clientId: p.clientId || clientId(),
+          obtainedAt: Date.now(),
+          ...r.payload,
+        },
+      }
     })
     if (outcome.kind === 'invalid') { log(`${tag} token invalid: ${outcome.reason}`); return null }
     // untouched：拿到的是此刻的当前记录（已被别处续过）；若它已作废 / 不存在，同样视为不可用
@@ -756,6 +1128,14 @@ module.exports = {
   PROVIDER_KEYS,
   providerOf,
   isProvider,
+  normalizeConnectUrl,
+  connectRequest,
+  probeGiteeConnect,
+  verifyGiteeConnect,
+  startGiteeConnect,
+  pollGiteeConnect,
+  refreshGiteeViaConnect,
+  createGiteeConnectFlow,
   giteeRedirectUri,
   exchangeGiteeCode,
   refreshGiteeToken,

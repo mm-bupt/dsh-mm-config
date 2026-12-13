@@ -3,7 +3,7 @@
  *
  * 用一个极简 hooks 运行时替代 react：useState 按「组件名:hook 序号」从 overrides 注入初始值，
  * useEffect 收集后执行一次（并执行其清理函数）。目的：让每个组件在各种状态分支（未登录 /
- * 设备码 / 已登录 / 仓库下拉各态 / 场景列表、新建展开、闸门、预览 / 标题行各状态）下都真正渲染一遍，
+ * 设备码 / 已登录 / 仓库下拉各态 / 分支列表、新建展开、闸门、预览 / 标题行各状态）下都真正渲染一遍，
  * 捕获运行时错误（undefined 属性访问、非法节点、select value 无对应 option 等）。
  * mount() 在此之上模拟「同一实例重渲染」（保留 hook 状态、只换 props），覆盖挂载之后才变出来的状态。
  */
@@ -58,11 +58,14 @@ const src = readFileSync(new URL('../client/index.js', import.meta.url), 'utf8')
 const fakeRequire = (id) => { if (id === 'react') return FakeReact; throw new Error('unexpected require: ' + id) }
 /** 模块里的 window：组件只在事件回调里用 window.open；页面来源（location）由个别用例临时设上。 */
 const fakeWindow = {}
+/** 模块里的 navigator / document：用例可按需替换（剪切板、下载、execCommand 等浏览器能力）。 */
+const fakeNavigator = {}
+const fakeDocumentEl = {}
 const mod = { exports: {} }
-new Function('require', 'module', 'exports', 'window', 'navigator', 'document', src)(fakeRequire, mod, mod.exports, fakeWindow, {}, {})
+new Function('require', 'module', 'exports', 'window', 'navigator', 'document', src)(fakeRequire, mod, mod.exports, fakeWindow, fakeNavigator, fakeDocumentEl)
 
 const C = mod.exports.__components
-assert.ok(C && C.SettingsPage && C.SyncCard && C.RepoRow && C.ScenarioSection, '__components 应导出')
+assert.ok(C && C.SettingsPage && C.SyncCard && C.RepoRow && C.BranchSection, '__components 应导出')
 
 /** 渲染一个组件（含子函数组件），执行一次 effect（随后执行其清理函数），返回根节点。 */
 function render(name, props, state = {}) {
@@ -193,7 +196,7 @@ const base = { t, busy: '', run, setNotice: noop, refresh: noop, bump: noop, seq
 
 const user = { login: 'octocat', name: 'The Octocat', avatar: '' }
 const repo = (over = {}) => ({ name: 'dsh-mm-config-repo', fullName: 'octocat/dsh-mm-config-repo', owner: 'octocat', private: true, htmlUrl: '', cloneUrl: '', updatedAt: null, desc: '', ...over })
-const settings = (over = {}) => ({ mode: 'github', repoUrl: 'https://github.com/octocat/dsh-mm-config-repo.git', repoFullName: 'octocat/dsh-mm-config-repo', repoPrivate: true, scenario: 'main', branch: 'main', gitBinary: 'git', githubClientId: '', includeCredentials: false, extraIncludes: '', extraExcludes: '', ...over })
+const settings = (over = {}) => ({ mode: 'github', repoUrl: 'https://github.com/octocat/dsh-mm-config-repo.git', repoFullName: 'octocat/dsh-mm-config-repo', repoPrivate: true, branch: 'main', gitBinary: 'git', githubClientId: '', ...over })
 const status = (over = {}) => ({
   instanceId: 'home-abcd1234',
   dshHome: '/tmp/x/.dsh',
@@ -202,7 +205,6 @@ const status = (over = {}) => ({
   repoExists: true,
   settings: settings(),
   branch: 'main',
-  scenario: { name: 'main', branch: 'main' },
   hasGitToken: false,
   github: { appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: true, user, flow: { phase: 'idle' } },
   credentialsAvailable: true,
@@ -219,11 +221,20 @@ const json = (tree) => JSON.stringify(tree)
 
 // ── 用例 ──────────────────────────────────────────────────────────────────
 
-test('SettingsPage：status 未加载 / 已加载；busy 时显示转圈提示', () => {
+test('SettingsPage：status 未加载 / 已加载；busy 时显示转圈提示；不含已移除的备份/导入/范围卡片', () => {
   assertClean(render('SettingsPage', { t }), 'SettingsPage(null)')
   const treeA = render('SettingsPage', { t }, { 'SettingsPage:0': status() })
-  assertClean(treeA, 'SettingsPage(status)')
+  const a = assertClean(treeA, 'SettingsPage(status)')
   assert.ok(json(treeA).includes('dmmc-spin'), '样式应含转圈 keyframes')
+  assert.equal(C.BackupCard, undefined)
+  assert.equal(C.ImportCard, undefined)
+  assert.equal(C.ScopeCard, undefined)
+  const pageText = a.texts.join(' ')
+  assert.ok(pageText.includes(ZH.overview) && pageText.includes(ZH.sync))
+  for (const removed of ['备份与导出', '导入备份', '备份范围']) assert.ok(!pageText.includes(removed), `页面不应包含「${removed}」`)
+  // 「在另一个设备应用」卡片位于概览与云同步之后，含导出 / 导入配置入口
+  assert.ok(pageText.includes(ZH.transferTitle) && pageText.includes(ZH.transferExport) && pageText.includes(ZH.transferImportToggle), '概览与云同步下方应有「在另一个设备应用」卡片')
+  assert.ok(pageText.indexOf(ZH.transferTitle) > pageText.indexOf(ZH.sync), '「在另一个设备应用」排在云同步卡片之后')
   const b = assertClean(render('SettingsPage', { t }, { 'SettingsPage:0': status(), 'SettingsPage:2': 'push' }), 'SettingsPage(busy)')
   const busyText = b.texts.join(' ')
   assert.ok(busyText.includes(ZH.busyPrefix) && busyText.includes(ZH.busyPush), 'busy 时应显示“正在执行：推送到云端”')
@@ -234,9 +245,9 @@ test('SyncBadge：未配置 / 检查中 / 已同步 / 未同步 / 尚未同步 /
     [{ ready: false }, ZH.stUnconfigured],
     [{ ready: true, sync: null }, ZH.stLoading],
     [{ ready: true, sync: { loading: true } }, ZH.stLoading],
-    [{ ready: true, sync: { synced: true, scenario: 'main', added: [], changed: [], removed: [] } }, ZH.stSynced.replace('{name}', 'main')],
-    [{ ready: true, sync: { synced: false, neverPushed: true, scenario: 'main', added: ['a'], changed: [], removed: [] } }, ZH.stNever],
-    [{ ready: true, sync: { synced: false, neverPushed: false, scenario: 'main', added: ['a'], changed: ['b'], removed: ['c'] } }, ZH.stDiff.replace('{n}', '3')],
+    [{ ready: true, sync: { synced: true, branch: 'main', added: [], changed: [], removed: [] } }, ZH.stSynced.replace('{name}', 'main')],
+    [{ ready: true, sync: { synced: false, neverPushed: true, branch: 'main', added: ['a'], changed: [], removed: [] } }, ZH.stNever],
+    [{ ready: true, sync: { synced: false, neverPushed: false, branch: 'main', added: ['a'], changed: ['b'], removed: ['c'] } }, ZH.stDiff.replace('{n}', '3')],
     [{ ready: true, sync: { error: 'boom' } }, ZH.stCheckFailed],
   ]
   for (const [props, expected] of cases) {
@@ -264,7 +275,8 @@ test('SyncCard：标题行只展示当前模式徽标 + 状态 + 按钮 + 图形
   const treeB = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true })
   const b = assertClean(treeB, 'config open')
   const textB = b.texts.join(' ')
-  for (const k of [ZH.syncMode, ZH.modeOff, ZH.modeGithub, ZH.modeUrl, ZH.account, ZH.repo, ZH.scenario]) assert.ok(textB.includes(k), `配置区应含「${k}」`)
+  for (const k of [ZH.syncMode, ZH.modeOff, ZH.modeGithub, ZH.modeUrl, ZH.account, ZH.repo, ZH.branch]) assert.ok(textB.includes(k), `配置区应含「${k}」`)
+  assert.ok(!textB.includes('应用场景'), '配置区不应再出现「应用场景」')
   assert.ok(json(treeB).includes('dmmc-seg'), '模式选择应在配置区')
   assert.notEqual(findNodes(treeB, (n) => n.type === 'div' && n.props.className === 'dmmc-cfg')[0].props.hidden, true, '展开时不应带 hidden')
   // 未登录（已选仓库）→ 自动展开（open 初值 false 但 effect 置 true；此处直接验证未就绪时标题行徽标）
@@ -277,12 +289,216 @@ test('SyncCard：标题行只展示当前模式徽标 + 状态 + 按钮 + 图形
   const textD = d.texts.join(' ')
   assert.ok(textD.includes(ZH.modeOff) && !textD.includes(ZH.stUnconfigured) && !textD.includes(ZH.stLoading))
   // 恢复预览抽屉
-  const treeD = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: true, scenario: 'main', added: [], changed: [], removed: [] }, 'SyncCard:3': { scenario: 'main', branch: 'main', total: 1, plan: [{ path: 'settings.yaml', action: 'overwrite', size: 1 }] } })
+  const treeD = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: true, branch: 'main', added: [], changed: [], removed: [] }, 'SyncCard:3': { branch: 'main', total: 1, plan: [{ path: 'settings.yaml', action: 'overwrite', size: 1 }] } })
   assertClean(treeD, 'restore drawer')
   assert.ok(audit(treeD).texts.join(' ').includes(ZH.confirmPull))
   // URL 模式
   const u = status({ settings: settings({ mode: 'url', repoFullName: '', repoUrl: 'https://git.example.com/a/b.git' }) })
   assertClean(render('SyncCard', { ...base, status: u, eff: u.settings }, { 'SyncCard:0': true }), 'url mode config')
+})
+
+test('SyncCard：标题行第三个按钮是「智能合并」（在推送 / 恢复之后）——两侧都有改动才可点；已一致 / 云端未推送 / 宿主不支持时禁用并说明原因', () => {
+  const s = status()
+  // hooks: 0 open, 1 sync, 2 seq, 3 restorePlan
+  const syncDiff = { synced: false, neverPushed: false, branch: 'main', added: ['a'], changed: ['b'], removed: [] }
+  const treeDiff = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': syncDiff })
+  const diff = assertClean(treeDiff, 'merge enabled')
+  assert.deepEqual(diff.buttons.map((b) => b.join('')).slice(0, 5), [ZH.pushNow, ZH.pullNow, ZH.mergeNow, '⟳', '▸'], '顺序：推送 → 恢复 → 智能合并 → ⟳ → 配置开关')
+  const on = buttonOf(treeDiff, ZH.mergeNow)
+  assert.equal(on.props.disabled, false, '两侧都有改动时可点')
+  assert.equal(on.props.title, ZH.mergeTitle)
+  const block = (sync, over, expected) => {
+    const st = status(over)
+    const tree = render('SyncCard', { ...base, status: st, eff: st.settings }, { 'SyncCard:0': false, 'SyncCard:1': sync })
+    assertClean(tree, 'merge blocked')
+    const b = buttonOf(tree, ZH.mergeNow)
+    assert.equal(b.props.disabled, true, `应禁用：${expected}`)
+    assert.ok(String(b.props.title).includes(expected), `悬停应说明原因：${expected}（实际：${b.props.title}）`)
+  }
+  block({ synced: true, branch: 'main', added: [], changed: [], removed: [] }, {}, ZH.mergeSynced)
+  block({ synced: false, neverPushed: true, branch: 'main', added: ['a'], changed: [], removed: [] }, {}, ZH.mergeNever)
+  block({ loading: true }, {}, ZH.mergeTitle)
+  block(syncDiff, { merge: { supported: false, reason: '宿主没有 tools 服务', sessions: 0 } }, '宿主没有 tools 服务')
+  // 老版本宿主的 /status 没有 merge 字段：按可用处理
+  const legacy = status({ merge: undefined })
+  const treeLegacy = render('SyncCard', { ...base, status: legacy, eff: legacy.settings }, { 'SyncCard:0': false, 'SyncCard:1': syncDiff })
+  assertClean(treeLegacy, 'legacy status')
+  assert.equal(buttonOf(treeLegacy, ZH.mergeNow).props.disabled, false)
+})
+
+test('智能合并：点按钮先弹窗确认「会新建会话」（取消不发起）→ POST /merge/begin（带会话标题）→ 跳转到宿主返回的会话；404 提示重启；409 原样说明；跳转不了时告诉用户去哪找', async () => {
+  const f = stubFetch()
+  const opened = []
+  const confirms = []
+  const origConfirm = globalThis.confirm
+  const setOpen = mod.exports.__setOpenSessionImpl
+  try {
+    const s = status({ merge: { supported: true, reason: null, sessions: 0 } })
+    const notices = []
+    const labels = []
+    f.respond['/sync/check'] = { synced: false, neverPushed: false, branch: 'main', added: ['settings.yaml'], changed: [], removed: ['skills/x/SKILL.md'] }
+    // 0) 取消弹窗：不发起 /merge/begin
+    f.respond['/merge/begin'] = { ok: true, sessionId: 'session-merge-9', branch: 'main' }
+    setOpen(async (id) => { opened.push(id); return true })
+    globalThis.confirm = (msg) => { confirms.push(msg); return false }
+    const m0 = mount('SyncCard', { ...base, run: realRun(labels, (n) => notices.push(n)), setNotice: (n) => notices.push(n), status: s, eff: s.settings }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(m0.render(), ZH.mergeNow).props.onClick()
+      assert.equal(confirms.length, 1, '点智能合并应弹窗确认')
+      assert.ok(confirms[0].includes('新建') && confirms[0].includes('会话') && confirms[0].includes('main'), '弹窗应明确说明会新建会话与对应分支')
+      assert.equal(f.calls.filter((c) => c.url === '/dsh-mm-config/api/merge/begin').length, 0, '取消确认时不应发起合并')
+    } finally { m0.unmount() }
+    // 1) 确认弹窗 → 成功：会话标题 = 合并配置 · 分支 · 月-日 时:分；跳转用到的是宿主返回的 sessionId
+    globalThis.confirm = (msg) => { confirms.push(msg); return true }
+    const m = mount('SyncCard', { ...base, run: realRun(labels, (n) => notices.push(n)), setNotice: (n) => notices.push(n), status: s, eff: s.settings }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick() // 等标题行的同步状态检查回来（之前按钮是禁用的）
+      const click = buttonOf(m.render(), ZH.mergeNow)
+      assert.equal(click.props.disabled, false)
+      await click.props.onClick()
+      const post = f.calls.find((c) => c.url === '/dsh-mm-config/api/merge/begin')
+      assert.equal(post && post.method, 'POST')
+      assert.match(post.body.title, /^合并配置 · main · \d{2}-\d{2} \d{2}:\d{2}$/, '会话标题：合并配置 · 分支 · 月-日 时:分')
+      assert.deepEqual(labels, ['merge'], '执行期间 busy 标签是 merge（显示“正在执行：准备智能合并”）')
+      assert.deepEqual(opened, ['session-merge-9'], '跳转到宿主创建的合并会话')
+      assert.deepEqual(notices.map((n) => n.text), [ZH.mergeStarted])
+    } finally { m.unmount() }
+    // 2) 宿主是升级前的旧代码（没有这个接口 → 404）：提示重启 dsh，不跳转
+    f.fail['/merge/begin'] = { status: 404, body: { error: 'not found' } }
+    const n2 = []
+    const m2 = mount('SyncCard', { ...base, run: realRun([], (n) => n2.push(n)), setNotice: (n) => n2.push(n), status: s, eff: s.settings }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(m2.render(), ZH.mergeNow).props.onClick()
+      assert.deepEqual(n2.map((n) => [n.kind, n.text]), [['err', ZH.mergeNeedsRestart]])
+      assert.equal(opened.length, 1, '404 时不跳转')
+    } finally { m2.unmount() }
+    // 3) 宿主判定无需合并（409）：原因（该点哪个按钮）原样显示
+    f.fail['/merge/begin'] = { status: 409, body: { error: '云端自本机上次同步（v1）之后没有变化，无需合并：直接「推送」即可。', code: 'MERGE_NOT_NEEDED', reason: 'remote-unchanged' } }
+    const n3 = []
+    const m3 = mount('SyncCard', { ...base, run: realRun([], (n) => n3.push(n)), setNotice: (n) => n3.push(n), status: s, eff: s.settings }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(m3.render(), ZH.mergeNow).props.onClick()
+      assert.deepEqual(n3.map((n) => [n.kind, n.text]), [['err', '云端自本机上次同步（v1）之后没有变化，无需合并：直接「推送」即可。']])
+    } finally { m3.unmount() }
+    // 4) 会话建好了但跳转不了（宿主没有 uiWorkspace 服务 / 列表里还找不到它）：告诉用户去「未分组」里找
+    delete f.fail['/merge/begin']
+    setOpen(async () => false)
+    const n4 = []
+    const m4 = mount('SyncCard', { ...base, run: realRun([], (n) => n4.push(n)), setNotice: (n) => n4.push(n), status: s, eff: s.settings }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(m4.render(), ZH.mergeNow).props.onClick()
+      assert.deepEqual(n4.map((n) => [n.kind, n.text]), [['err', ZH.mergeOpenFailed.replace('{id}', 'session-merge-9')]])
+    } finally { m4.unmount() }
+  } finally { globalThis.confirm = origConfirm; setOpen(null); f.restore() }
+})
+
+test('智能合并的跳转（apply 接上宿主服务）：列表里还没有这个会话时拉一次列表再重试；一直找不到 / 没有服务 / 别的错误 → 如实返回失败', async () => {
+  const f = stubFetch()
+  const setOpen = mod.exports.__setOpenSessionImpl
+  try {
+    f.respond['/merge/begin'] = { ok: true, sessionId: 'session-merge-9' }
+    f.respond['/sync/check'] = { synced: false, neverPushed: false, branch: 'main', added: ['settings.yaml'], changed: [], removed: [] }
+    const s = status({ merge: { supported: true, reason: null, sessions: 0 } })
+    /** 用假的客户端 Context 调真实的 apply()：uiWorkspace.openSession 前 failTimes 次报 unknown session。 */
+    const wire = ({ failTimes = 0, error, withUi = true }) => {
+      const calls = { open: 0, refresh: 0 }
+      let left = failTimes
+      mod.exports.apply({
+        effect: (fn) => fn(),
+        slots: { inject: (_key, factory) => factory(), register: () => () => {} },
+        get: (name) => {
+          if (name === 'uiWorkspace' && withUi) return { openSession: () => { calls.open++; if (left-- > 0) throw new Error(error || 'sessions.retain: unknown session session-merge-9') } }
+          if (name === 'sessions') return { refresh: async () => { calls.refresh++ } }
+          return null
+        },
+      })
+      return calls
+    }
+    const click = async (calls) => {
+      const notices = []
+      const push = (n) => notices.push(n)
+      const m = mount('SyncCard', { ...base, run: realRun([], push), setNotice: push, status: s, eff: s.settings }, { 'SyncCard:0': false })
+      try {
+        await tick(); await tick()
+        await buttonOf(m.render(), ZH.mergeNow).props.onClick()
+        return notices.map((n) => [n.kind, n.text])
+      } finally { m.unmount() }
+    }
+    // 1) 前两次列表里还没有它：拉一次列表，第三次打开成功
+    const c1 = wire({ failTimes: 2 })
+    assert.deepEqual(await click(c1), [['ok', ZH.mergeStarted]])
+    assert.deepEqual(c1, { open: 3, refresh: 1 }, '拉一次列表后重试，直到打开成功')
+    // 2) 始终找不到：重试几次后放弃，如实告诉用户去「未分组」里找（不抛错）
+    const c2 = wire({ failTimes: Infinity })
+    assert.deepEqual(await click(c2), [['err', ZH.mergeOpenFailed.replace('{id}', 'session-merge-9')]])
+    assert.equal(c2.open, 6)
+    assert.equal(c2.refresh, 1)
+    // 3) 别的错误（不是「还没找到」）：不重试，按跳转失败处理
+    const c3 = wire({ failTimes: Infinity, error: 'layout is disposed' })
+    assert.deepEqual((await click(c3))[0][0], 'err')
+    assert.deepEqual(c3, { open: 1, refresh: 0 })
+    // 4) 宿主没有 uiWorkspace 服务：一次都不试
+    const c4 = wire({ withUi: false })
+    assert.ok((await click(c4))[0][1].includes(ZH.mergeOpenFailed.split('{id}')[0]))
+    assert.deepEqual(c4, { open: 0, refresh: 0 })
+  } finally { setOpen(null); f.restore() }
+})
+
+test('Overview：分别列出「同步版本」「版本时间」「最新版本时间」「刷新时间」；旧记录缺 versionAt 时从标签兜底；同步检查结果实时更新最新版本时间与刷新时间', () => {
+  const versionAt = '2026-12-11T10:00:00.000Z'
+  const latestAt = '2026-12-11T14:05:00.000Z'
+  const refreshedAt = Date.parse('2026-12-11T14:39:20.000Z')
+  const s = status({
+    lastSync: { kind: 'pull', branch: 'main', repo: settings().repoUrl, commit: 'abc1234567', tag: 'dsh-mm-config/main/v20261211-100000', versionAt, at: '2026-12-11T11:00:00.000Z' },
+    remoteLatestAt: latestAt,
+    lastRefreshedAt: refreshedAt,
+  })
+  const tree = render('Overview', { ...base, status: s })
+  const a = assertClean(tree, 'synced version')
+  const text = a.texts.join(' ')
+  assert.ok(text.includes(ZH.syncVersion) && text.includes('dsh-mm-config/main/v20261211-100000'), '应显示同步标签')
+  assert.ok(text.includes(ZH.versionTime) && text.includes(new Date(versionAt).toLocaleString()), '应单独显示版本时间')
+  assert.ok(text.includes(ZH.latestVersionTime) && text.includes(new Date(latestAt).toLocaleString()), '应单独显示最新版本时间')
+  assert.ok(text.includes(ZH.refreshTime) && text.includes(new Date(refreshedAt).toLocaleString()), '应单独显示刷新时间')
+  // 检查 <dd> 逐项对应：同步版本 / 版本时间 / 最新版本时间 / 刷新时间
+  const dds = findNodes(tree, (n) => n.type === 'dd').map((n) => textsOf(n).join(''))
+  assert.equal(dds[2], 'dsh-mm-config/main/v20261211-100000', '同步版本行只显示版本号')
+  assert.equal(dds[3], new Date(versionAt).toLocaleString(), '版本时间行显示本机当前版本创建时间')
+  assert.equal(dds[4], new Date(latestAt).toLocaleString(), '最新版本时间行显示远端最新版本时间')
+  assert.equal(dds[5], new Date(refreshedAt).toLocaleString(), '刷新时间行显示从远端查询刷新的时间')
+  // SyncCard 实时传入的新同步检查结果覆盖展示
+  const newerLatest = '2026-12-11T15:00:00.000Z'
+  const newerRefresh = Date.parse('2026-12-11T15:01:00.000Z')
+  const liveDds = findNodes(render('Overview', { ...base, status: s, sync: { branch: 'main', synced: false, neverPushed: false, remoteHeadAt: newerLatest, refreshedAt: newerRefresh } }), (n) => n.type === 'dd').map((n) => textsOf(n).join(''))
+  assert.equal(liveDds[4], new Date(newerLatest).toLocaleString(), '实时同步检查应更新最新版本时间')
+  assert.equal(liveDds[5], new Date(newerRefresh).toLocaleString(), '实时同步检查应更新刷新时间')
+  // 兼容旧 state.lastSync（没有 versionAt 字段）：从标签里的 UTC 时间戳兜底解析
+  const legacy = status({ lastSync: { kind: 'push', branch: 'main', repo: settings().repoUrl, commit: 'abc1234567', tag: 'dsh-mm-config/main/v20261211-100000', at: '2026-12-11T11:00:00.000Z' } })
+  const legacyDds = findNodes(render('Overview', { ...base, status: legacy }), (n) => n.type === 'dd').map((n) => textsOf(n).join(''))
+  assert.equal(legacyDds[3], new Date(versionAt).toLocaleString(), '无 versionAt 时应从标签解析版本时间')
+  assert.equal(legacyDds[4], '—', '未从远端查询到版本时最新版本时间为 —')
+  assert.equal(legacyDds[5], ZH.never, '从未从远端刷新时刷新时间为「从未」')
+  // 记录属于别的分支：不适用
+  const other = status({ lastSync: { ...s.lastSync, branch: 'release/work' } })
+  assert.ok(assertClean(render('Overview', { ...base, status: other }), 'other branch').texts.join(' ').includes(ZH.noSyncVersion))
+  // 标签没打上：显示短提交号 + 原因，仍展示版本时间、最新版本时间与刷新时间
+  const failed = status({ lastSync: { ...s.lastSync, tag: null, tagError: 'git push: boom' }, remoteLatestAt: latestAt, lastRefreshedAt: refreshedAt })
+  const failedText = assertClean(render('Overview', { ...base, status: failed }), 'tag failed').texts.join(' ')
+  assert.ok(failedText.includes('abc1234') && failedText.includes(ZH.syncTagFailed.replace('{err}', 'git push: boom')))
+  assert.ok(failedText.includes(new Date(versionAt).toLocaleString()) && failedText.includes(new Date(latestAt).toLocaleString()) && failedText.includes(new Date(refreshedAt).toLocaleString()))
+  // 从没同步过 / 没配置同步
+  assert.ok(assertClean(render('Overview', { ...base, status: status() }), 'never').texts.join(' ').includes(ZH.noSyncVersion))
+  const off = status({ settings: settings({ mode: '', repoFullName: '', repoUrl: '' }) })
+  assert.ok(!assertClean(render('Overview', { ...base, status: off }), 'mode off').texts.join(' ').includes(ZH.noSyncVersion))
+  // 智能合并的最近结果带阶段；找不到 git 时的路径输入行也能渲染（busy 由 props 传入）
+  const merged = status({ lastResult: { kind: 'merge', phase: 'sync', ok: true, at: '2026-12-11T14:39:20.000Z', branch: 'main' }, gitAvailable: false })
+  const mergedText = assertClean(render('Overview', { ...base, status: merged, busy: '' }), 'merge result').texts.join(' ')
+  assert.ok(mergedText.includes('⇉') && mergedText.includes('同步'))
+  assert.ok(mergedText.includes(ZH.gitPath), '找不到 git 时显示路径输入行')
 })
 
 test('GithubLogin：账号行只放登录状态——仅完全没配 Client ID 时出现填写入口；空闲 / 设备码等待（转圈）/ 出错 / 已登录；不含 OAuth 高级设置、来源提示与退出登录', () => {
@@ -315,12 +531,12 @@ test('GithubLogin：账号行只放登录状态——仅完全没配 Client ID �
 })
 
 test('GithubConfig：退出登录在整个 GitHub 配置区的最底部（仅已登录时出现一次）；不出现 OAuth 配置', () => {
-  // 嵌套 hooks：RepoRow:0 repos；ScenarioSection:0 list
+  // 嵌套 hooks：RepoRow:0 repos；BranchSection:0 list
   const s = status()
-  const tree = assertClean(render('GithubConfig', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': [], 'ScenarioSection:0': [] }), 'config authorized')
+  const tree = assertClean(render('GithubConfig', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': [], 'BranchSection:0': [] }), 'config authorized')
   const text = tree.texts.join(' ')
-  for (const k of ['The Octocat', ZH.repo, ZH.scenario]) assert.ok(text.includes(k), `应包含「${k}」`)
-  assert.deepEqual(tree.buttons[tree.buttons.length - 1], [ZH.logout], '最后一个按钮应是退出登录（在仓库 / 场景之后）')
+  for (const k of ['The Octocat', ZH.repo, ZH.branch]) assert.ok(text.includes(k), `应包含「${k}」`)
+  assert.deepEqual(tree.buttons[tree.buttons.length - 1], [ZH.logout], '最后一个按钮应是退出登录（在仓库 / 分支之后）')
   assert.equal(tree.buttons.filter((b) => b.join(' ') === ZH.logout).length, 1, '退出登录只出现一次')
   assert.ok(!text.includes(ZH.appMissing) && !text.includes(ZH.clientId), '内置 Client ID 可用时不出现 OAuth 配置')
   const out = status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } })
@@ -329,8 +545,8 @@ test('GithubConfig：退出登录在整个 GitHub 配置区的最底部（仅已
   assert.ok(t2.texts.join(' ').includes(ZH.stepLogin), '未选仓库时显示步骤引导')
 })
 
-test('RepoRow：可输入筛选的组合框——输入即过滤、列表末项恒为「＋ 新建」；不存在的名字可直接新建；已有仓库 → 使用', () => {
-  // hooks: 0 repos, 1 pick, 2 isPrivate, 3 reposMeta, 4 reposRefreshing, 5 listOpen, 6 inputRef
+test('RepoRow：不显示仓库数量；仓库信息都在同一行内；可输入筛选、列表末项恒为「＋ 新建」；已有仓库 → 使用', () => {
+  // hooks: 0 repos, 1 pick, 2 isPrivate, 3 listOpen, 4 inputRef
   const s = status()
   const free = settings({ repoFullName: '' })
   const treeL = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': null })
@@ -338,22 +554,34 @@ test('RepoRow：可输入筛选的组合框——输入即过滤、列表末项�
   assert.ok(json(treeL).includes('dmmc-spin'), '加载中应转圈')
 
   const list = [repo(), repo({ fullName: 'octocat/public', name: 'public', private: false }), repo({ fullName: 'octocat/notes', name: 'notes' })]
+  // 正常态（已选仓库）：输入框 + 私有徽标 + 使用该仓库按钮都在同一行（dmmc-repo-row），无第二行，且不显示「N 个仓库」
+  const steadyTree = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list })
+  const steady = assertClean(steadyTree, 'steady single row')
+  const steadyText = steady.texts.join(' ')
+  assert.ok(!/\d+\s*个仓库/.test(steadyText), '不应显示「N 个仓库」')
+  const repoRows = findNodes(steadyTree, (n) => n.type === 'div' && typeof n.props.className === 'string' && n.props.className.includes('dmmc-combo-row'))
+  assert.equal(repoRows.length, 1, '应有单一仓库信息行')
+  assert.equal(findNodes(steadyTree, (n) => n.type === 'div' && n.props.className === 'dmmc-col').length, 0, '正常态不应拆成两行')
+  const rowText = audit(repoRows[0]).texts.join(' ')
+  assert.ok(rowText.includes(ZH.privateBadge) && rowText.includes(ZH.useRepo), '私有徽标与使用按钮应与输入框在同一行')
+
   // 输入框文字 = 当前仓库；列表展开时显示全部（带私有 / 公开徽标），末项是「新建其它仓库…」（名字已存在，不提供同名新建）
-  const open = assertClean(render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:3': true }), 'list open')
+  const openTree = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:3': true })
+  const open = assertClean(openTree, 'list open')
   const openText = open.texts.join(' ')
   for (const k of ['octocat/dsh-mm-config-repo', 'octocat/public', 'octocat/notes', ZH.privateBadge, ZH.publicBadge, `＋ ${ZH.repoNewOther}`]) assert.ok(openText.includes(k), `应包含「${k}」`)
   assert.ok(!openText.includes(ZH.createAs.split('{name}')[0]), '名字已存在时末项不是同名新建')
-  const openJson = json(render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': list, 'RepoRow:3': true }))
+  assert.ok(!/\d+\s*个仓库/.test(openText), '列表展开时也不显示仓库数量')
+  const openJson = json(openTree)
   assert.ok(openJson.includes('"role":"listbox"') && openJson.includes('"aria-expanded":true'))
   assert.ok(open.buttons.some((b) => b.includes(ZH.useRepo)), '已有仓库应有「使用该仓库」（当前已配置 → 禁用）')
   assert.ok(openJson.includes('"disabled":true'), '当前同步仓库的「使用该仓库」应禁用')
-  assert.ok(openText.includes(ZH.repoCount.replace('{n}', '3')))
 
-  // 输入即筛选（不区分大小写、子串）：'CAT/PU' → 只剩 octocat/public，状态显示 n / total
+  // 输入即筛选（不区分大小写、子串）：'CAT/PU' → 只剩 octocat/public，不显示「1 / 3 个仓库」
   const filtered = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'CAT/PU', 'RepoRow:3': true }), 'filtered')
   const fText = filtered.texts.join(' ')
   assert.ok(fText.includes('octocat/public') && !fText.includes('octocat/notes'), '应按输入过滤')
-  assert.ok(fText.includes(ZH.repoCountFiltered.replace('{n}', '1').replace('{total}', '3')), fText)
+  assert.ok(!/\d+\s*个仓库/.test(fText), '筛选时也不显示仓库数量')
   assert.ok(fText.includes(`＋ ${ZH.createAs.replace('{name}', 'CAT/PU')}`), '筛选后末项是「新建「输入的名字」」')
   assert.ok(!fText.includes(ZH.createRepoBtn), '输入过程中（列表展开）不显示新建面板')
 
@@ -368,69 +596,116 @@ test('RepoRow：可输入筛选的组合框——输入即过滤、列表末项�
   // 公开创建 → 强提醒
   const pub = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': [], 'RepoRow:1': 'octocat/dsh-mm-config-repo', 'RepoRow:2': false }), 'public create')
   assert.ok(pub.texts.join(' ').includes(ZH.createPublicWarn))
-  // 已有仓库 → 徽标 + 可用的「使用该仓库」
-  const use = assertClean(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' }), 'use public')
+  // 已有仓库 → 徽标 + 可用的「使用该仓库」在同一行
+  const useTree = render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' })
+  const use = assertClean(useTree, 'use public')
   assert.ok(use.texts.join(' ').includes(ZH.publicBadge) && use.buttons.some((b) => b.includes(ZH.useRepo)))
-  assert.ok(!json(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' })).match(/"disabled":true[^}]*}|"className":"dmmc-btn dmmc-btn-primary"[^}]*"disabled":true/), '未配置时「使用该仓库」应可用')
+  assert.ok(!json(useTree).match(/"disabled":true[^}]*}|"className":"dmmc-btn dmmc-btn-primary"[^}]*"disabled":true/), '未配置时「使用该仓库」应可用')
   // 列表默认收起
-  assert.ok(!json(render('RepoRow', { ...base, status: s, eff: free }, { 'RepoRow:0': list, 'RepoRow:1': 'octocat/public' })).includes('"role":"listbox"'), '未聚焦时列表应收起')
+  assert.ok(!json(useTree).includes('"role":"listbox"'), '未聚焦时列表应收起')
 })
 
-test('ScenarioSection：列表末尾「＋ 新建场景」按钮；点击后展开表单（继承自默认当前）；闸门；预览（有/无备份、放弃）', () => {
-  // hooks: 0 list, 1 creating, 2 pick, 3 preview, 4 discard, 5 gate, 6 pendingAction, 7 newName, 8 from
+test('BranchSection：与仓库行同款单行组合框——输入筛选、列表末项恒为「＋ 新建」；已有分支 → 使用该分支；不存在的名字可直接创建；闸门与预览', () => {
+  // hooks: 0 list, 1 pick, 2 listOpen, 3 preview, 4 discard, 5 gate, 6 pendingAction, 7 from, 8 inputRef
   const s = status()
   const list = [
-    { name: 'main', branch: 'main', current: true, hasRemote: true },
-    { name: 'work', branch: 'release/work', current: false, hasRemote: false },
+    { name: 'main', current: true, hasRemote: true },
+    { name: 'work', current: false, hasRemote: false },
+    { name: 'release/v1', current: false, hasRemote: true },
   ]
-  const a = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list }), 'list')
-  const text = a.texts.join(' ')
-  assert.ok(text.includes('release/work') && text.includes(ZH.noRemote) && text.includes(ZH.currentBadge))
-  assert.ok(a.buttons.some((b) => b.includes(ZH.newScenarioBtn)), '列表末尾应有“＋ 新建场景”按钮')
-  assert.ok(!text.includes(ZH.inheritFrom), '未点击新建时不应展开表单')
-  const b = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:1': true }), 'creating')
-  assert.ok(b.texts.join(' ').includes(ZH.inheritFrom) && b.texts.join(' ').includes(ZH.scenarioInheritHint.split('：')[0]))
-  const fromSel = b.selects.find((x) => x.values.includes('main') && x.values.includes('work'))
-  assert.equal(fromSel.value, 'main', '继承自默认当前场景')
+  // 加载中：单行内转圈
+  const treeL = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': null })
+  assertClean(treeL, 'loading')
+  assert.ok(json(treeL).includes('dmmc-spin') && audit(treeL).texts.join(' ').includes(ZH.busyBranches))
+
+  // 正常态（当前分支 main）：单行 dmmc-combo-row、无 dmmc-col、「使用该分支」禁用、列表默认收起
+  const steadyTree = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list })
+  const steady = assertClean(steadyTree, 'steady')
+  const steadyText = steady.texts.join(' ')
+  assert.ok(steadyText.includes(ZH.branch) && steadyText.includes(ZH.useBranch))
+  assert.ok(!steadyText.includes('应用场景') && !steadyText.includes('当前场景'), '不应出现应用场景文案')
+  assert.equal(findNodes(steadyTree, (n) => n.type === 'div' && typeof n.props.className === 'string' && n.props.className.includes('dmmc-combo-row')).length, 1, '应有单一分支信息行')
+  assert.equal(findNodes(steadyTree, (n) => n.type === 'div' && n.props.className === 'dmmc-col').length, 0, '正常态不应拆成多行')
+  assert.ok(!json(steadyTree).includes('"role":"listbox"'), '未聚焦时下拉应收起')
+  assert.equal(buttonOf(steadyTree, ZH.useBranch).props.disabled, true, '已是当前分支时「使用该分支」应禁用')
+
+  // 下拉展开：显示全部分支（含「当前」/「尚未推送」徽标），末项是「＋ 新建其它分支…」
+  const openTree = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:2': true })
+  const open = assertClean(openTree, 'list open')
+  const openText = open.texts.join(' ')
+  for (const k of ['main', 'work', 'release/v1', ZH.currentBadge, ZH.noRemote, `＋ ${ZH.branchNewOther}`]) assert.ok(openText.includes(k), `应包含「${k}」`)
+  assert.ok(!openText.includes(ZH.createAs.split('{name}')[0]), '名字已存在时末项不是同名新建')
+  assert.ok(json(openTree).includes('"role":"listbox"') && json(openTree).includes('"aria-expanded":true'))
+
+  // 输入筛选（不区分大小写、子串）：'REL' → 只剩 release/v1，末项是「＋ 新建「REL」」，展开时不显示新建面板
+  const filtered = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'REL', 'BranchSection:2': true }), 'filtered')
+  const fText = filtered.texts.join(' ')
+  assert.ok(fText.includes('release/v1') && !fText.includes('work'), '应按输入过滤')
+  assert.ok(fText.includes(`＋ ${ZH.createAs.replace('{name}', 'REL')}`), '筛选后末项是「新建「输入的名字」」')
+  assert.ok(!fText.includes(ZH.createBranchBtn), '下拉展开时不显示新建面板')
+
+  // 输入不存在的合法分支名（含多段）→ 收起下拉后出现新建面板（基于分支默认当前）
+  const createTree = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'feat/demo' })
+  const cr = assertClean(createTree, 'create panel')
+  const crText = cr.texts.join(' ')
+  assert.ok(crText.includes(ZH.branchMissingHint.replace('{name}', 'feat/demo')) && crText.includes(ZH.inheritFrom) && crText.includes(ZH.branchInheritHint))
+  assert.ok(cr.buttons.some((b) => b.includes(ZH.createBranchBtn)))
+  const fromSel = cr.selects.find((x) => x.values.includes('main') && x.values.includes('work'))
+  assert.equal(fromSel.value, 'main', '基于默认当前分支')
+
+  // 输入非法分支名 → 不显示新建面板
+  const badName = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'bad name' }), 'invalid name')
+  assert.ok(!badName.texts.join(' ').includes(ZH.createBranchBtn), '非法分支名不应出现新建面板')
+
+  // 选中已有非当前分支（work，尚未推送）→ 单行内显示「尚未推送」徽标与可用的「使用该分支」
+  const pickWork = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'work' })
+  const pw = assertClean(pickWork, 'pick work')
+  assert.ok(pw.texts.join(' ').includes(ZH.noRemote))
+  assert.equal(buttonOf(pickWork, ZH.useBranch).props.disabled, false, '选中非当前分支时「使用该分支」应可用')
+  assert.equal(findNodes(pickWork, (n) => n.type === 'div' && n.props.className === 'dmmc-col').length, 0, '选中已有分支仍保持单行')
+
+  // 闸门 / 预览（有/无配置、放弃）/ 加载失败
   const sync = { synced: false, neverPushed: false, added: ['a'], removed: [], changed: ['b'], localCount: 2, remoteCount: 1 }
-  const g = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:5': { sync } }), 'gate')
+  const g = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'work', 'BranchSection:5': { sync } }), 'gate')
   assert.ok(g.texts.join(' ').includes(ZH.unsyncedTitle) && g.buttons.some((x) => x.includes(ZH.gateSync)))
-  const preview = { scenario: 'work', branch: 'release/work', same: false, unsynced: { ...sync, synced: true }, hasTarget: true, hasBackup: true, total: 2, plan: [{ path: 'settings.yaml', action: 'overwrite', size: 1, warn: null }] }
-  const p = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': preview }), 'preview')
-  assert.ok(p.texts.join(' ').includes(ZH.confirmSwitch) && p.texts.join(' ').includes(ZH.applyFromScenario.split('{s}')[0]))
-  const nb = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': { ...preview, hasBackup: false, plan: null, total: 0 } }), 'preview no backup')
+  const preview = { branch: 'work', same: false, unsynced: { ...sync, synced: true }, hasTarget: true, hasBackup: true, total: 2, plan: [{ path: 'settings.yaml', action: 'overwrite', size: 1, warn: null }] }
+  const p = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'work', 'BranchSection:3': preview }), 'preview')
+  assert.ok(p.texts.join(' ').includes(ZH.confirmSwitch) && p.texts.join(' ').includes(ZH.applyFromBranch.split('{b}')[0]))
+  const nb = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'work', 'BranchSection:3': { ...preview, hasBackup: false, plan: null, total: 0 } }), 'preview no backup')
   assert.ok(nb.texts.join(' ').includes(ZH.targetNoBackup))
-  assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': list, 'ScenarioSection:3': preview, 'ScenarioSection:4': true }), 'preview discard')
-  const e = assertClean(render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': { error: 'boom' } }), 'list error')
+  assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': list, 'BranchSection:1': 'work', 'BranchSection:3': preview, 'BranchSection:4': true }), 'preview discard')
+  const e = assertClean(render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': { error: 'boom' } }), 'list error')
   assert.ok(e.texts.join(' ').includes('boom'))
 })
 
-test('其余卡片：URL 模式 / 备份 / 导入 / 范围', () => {
+test('其余卡片：URL 模式', () => {
   const s = status({ settings: settings({ mode: 'url', repoFullName: '', repoUrl: 'https://git.example.com/a/b.git' }) })
   assertClean(render('UrlSync', { ...base, status: s, eff: s.settings }), 'UrlSync')
-  assertClean(render('BackupCard', base, { 'BackupCard:0': [{ name: 'a.zip', size: 10, createdAt: null }] }), 'BackupCard')
-  assertClean(render('ImportCard', base, { 'ImportCard:1': { buf: new ArrayBuffer(1), manifest: { includeCredentials: true, createdAt: null }, plan: [{ path: 'x', action: 'new', size: 1 }], name: 'a.zip' } }), 'ImportCard')
-  assertClean(render('ScopeCard', { ...base, eff: status().settings }, { 'ScopeCard:0': true, 'ScopeCard:3': { total: 1, bytes: 1, files: [{ path: 'x', size: 1 }], skipped: [] } }), 'ScopeCard')
 })
 
-test('RefreshPolicy：行式布局——下拉手动 / 自动刷新（默认自动）；自动时跟「30 分钟刷新」输入框，框内 ⊗ 恢复默认；手动时没有输入框', () => {
+test('RefreshPolicy：行名为「刷新」——下拉手动 / 自动刷新（默认自动）；自动时跟「30 分钟刷新」输入框与 ⊗；同行带「更新提醒」复选框（默认不勾选）', async () => {
   // hooks: 0 mins
+  assert.equal(ZH.refreshPolicy, '刷新', '行名应为「刷新」')
   const treeOn = render('RefreshPolicy', { ...base, eff: status().settings })
   const on = assertClean(treeOn, 'refresh auto')
   const onText = on.texts.join(' ')
-  for (const k of [ZH.refreshPolicy, ZH.refreshManual, ZH.refreshAuto, ZH.refreshEveryMinutes]) assert.ok(onText.includes(k), `应包含「${k}」`)
+  for (const k of [ZH.refreshPolicy, ZH.refreshManual, ZH.refreshAuto, ZH.refreshEveryMinutes, ZH.notifyRemoteUpdate]) assert.ok(onText.includes(k), `应包含「${k}」`)
   assert.equal(on.selects.length, 1)
   assert.deepEqual(on.selects[0], { value: 'auto', values: ['manual', 'auto'] })
   assert.ok(json(treeOn).includes('"value":"30"'), '间隔输入框默认 30')
+  const cbOff = findNodes(treeOn, (n) => n.type === 'input' && n.props.type === 'checkbox')
+  assert.equal(cbOff.length, 1, '刷新行应包含「更新提醒」复选框')
+  assert.equal(cbOff[0].props.checked, false, '更新提醒默认不勾选')
   const reset = JSON.parse(JSON.stringify(treeOn, (k, v) => (typeof v === 'function' ? undefined : v)))
   const resetBtn = findNodes(reset, (n) => n.type === 'button' && n.props.className === 'dmmc-input-reset')
   assert.equal(resetBtn.length, 1, '输入框内应有一个恢复默认按钮')
   assert.equal(resetBtn[0].props.disabled, true, '已是默认值时 ⊗ 置灰')
   assert.equal(resetBtn[0].props.title, ZH.resetDefault.replace('{n}', '30'))
-  const custom = status({ settings: settings({ autoRefresh: true, refreshIntervalMin: 45 }) })
+  const custom = status({ settings: settings({ autoRefresh: true, refreshIntervalMin: 45, notifyRemoteUpdate: true }) })
   const tree45 = render('RefreshPolicy', { ...base, eff: custom.settings })
   assertClean(tree45, 'refresh 45')
   assert.ok(json(tree45).includes('"value":"45"'), '显示已保存的间隔')
+  assert.equal(findNodes(tree45, (n) => n.type === 'input' && n.props.type === 'checkbox')[0].props.checked, true, '开启后复选框为勾选状态')
   const r45 = findNodes(JSON.parse(JSON.stringify(tree45, (k, v) => (typeof v === 'function' ? undefined : v))), (n) => n.type === 'button' && n.props.className === 'dmmc-input-reset')
   assert.equal(r45[0].props.disabled, false, '非默认值时 ⊗ 可点')
   const off = status({ settings: settings({ autoRefresh: false, refreshIntervalMin: 10 }) })
@@ -439,10 +714,68 @@ test('RefreshPolicy：行式布局——下拉手动 / 自动刷新（默认自�
   assert.equal(o.selects[0].value, 'manual')
   assert.ok(!json(treeOff).includes('dmmc-inputwrap'), '手动刷新时不显示间隔输入框')
   assert.ok(!o.texts.join(' ').includes(ZH.refreshEveryMinutes))
+  assert.ok(o.texts.join(' ').includes(ZH.notifyRemoteUpdate), '手动刷新时也保留「更新提醒」复选框')
+  // 勾选「更新提醒」→ PUT /settings { notifyRemoteUpdate: true } 并同步给全局浮层总线；宿主未重启返回 nothing:true 时明确提示重启
+  const f = stubFetch()
+  const bus = mod.exports.__updateNoticeBus
+  try {
+    f.respond['/settings'] = { ok: true }
+    bus.sync(false, null)
+    const notices = []
+    const m = mount('RefreshPolicy', { ...base, run: realRun([], (n) => notices.push(n)), setNotice: (n) => notices.push(n), eff: status().settings })
+    try {
+      const cb = findNodes(m.tree, (n) => n.type === 'input' && n.props.type === 'checkbox')[0]
+      await cb.props.onChange({ target: { checked: true } })
+      const put = f.calls.find((c) => c.url === '/dsh-mm-config/api/settings' && c.method === 'PUT')
+      assert.deepEqual(put && put.body, { notifyRemoteUpdate: true })
+      assert.equal(bus.enabled, true)
+      // 宿主尚未重启（旧代码不认 notifyRemoteUpdate → ok:false, nothing:true）→ 提示重启而不是静默无反应
+      f.respond['/settings'] = { ok: false, nothing: true, ignored: [] }
+      bus.sync(false, null)
+      notices.length = 0
+      await cb.props.onChange({ target: { checked: true } })
+      assert.deepEqual(notices.map((n) => [n.kind, n.text]), [['err', ZH.settingNeedsRestart]])
+      assert.equal(bus.enabled, false)
+    } finally { m.unmount(); bus.sync(false, null) }
+  } finally { f.restore() }
   // 配置区展开时该行出现在模式配置之后
-  const cfgTree = render('SyncCard', { ...base, status: status(), eff: status().settings }, { 'SyncCard:0': true, 'RepoRow:0': [], 'ScenarioSection:0': [] })
+  const cfgTree = render('SyncCard', { ...base, status: status(), eff: status().settings }, { 'SyncCard:0': true, 'RepoRow:0': [], 'BranchSection:0': [] })
   const cfg = assertClean(cfgTree, 'sync config with refresh policy')
-  assert.ok(cfg.texts.includes(ZH.refreshPolicy), '配置区应包含刷新配置行')
+  assert.ok(cfg.texts.includes(ZH.refreshPolicy), '配置区应包含刷新行')
+})
+
+test('UpdateNoticeOverlay：未开启或无远端更新时不渲染；开启且有更新时显示全局浮层提醒，点「知道了」关闭并通知宿主忽略该提交', async () => {
+  const f = stubFetch()
+  const bus = mod.exports.__updateNoticeBus
+  try {
+    f.respond['/status'] = status()
+    f.respond['/update-notice/dismiss'] = { ok: true }
+    bus.sync(false, null)
+    // 关闭或无更新 → null
+    assert.equal(render('UpdateNoticeOverlay', { t }, { 'UpdateNoticeOverlay:0': { enabled: false, notice: { repo: 'o/r', branch: 'main', commit: 'abc1234567', total: 2 } } }), null)
+    assert.equal(render('UpdateNoticeOverlay', { t }, { 'UpdateNoticeOverlay:0': { enabled: true, notice: null } }), null)
+    // 开启且有更新 → 显示标题、分支、短提交号、差异数与「知道了」按钮
+    const notice = { repo: 'octocat/dsh-mm-config-repo', branch: 'main', commit: 'abc123456789', total: 3 }
+    const tree = render('UpdateNoticeOverlay', { t }, { 'UpdateNoticeOverlay:0': { enabled: true, notice } })
+    const a = assertClean(tree, 'update overlay')
+    const text = a.texts.join(' ')
+    assert.ok(text.includes(ZH.remoteUpdateTitle) && text.includes('main') && text.includes('abc1234') && text.includes('3'))
+    // 点击「知道了」→ 立即清总线并 POST /update-notice/dismiss
+    bus.sync(true, notice)
+    buttonOf(tree, ZH.dismiss).props.onClick()
+    await tick()
+    assert.equal(bus.notice, null)
+    const post = f.calls.find((c) => c.url === '/dsh-mm-config/api/update-notice/dismiss' && c.method === 'POST')
+    assert.deepEqual(post && post.body, { repo: notice.repo, branch: 'main', commit: 'abc123456789' })
+    // apply() 应向 shell.overlay 注册浮层槽位
+    const slots = []
+    mod.exports.apply({
+      effect: (fn) => fn(),
+      slots: { inject: (key, factory) => { slots.push(key); return factory() }, register: () => () => {} },
+      get: () => null,
+    })
+    assert.ok(slots.includes('shell.overlay'), 'apply 应注册 shell.overlay 浮层槽位')
+  } finally { bus.sync(false, null); f.restore() }
 })
 
 /** 深度优先收集满足谓词的节点。 */
@@ -458,22 +791,22 @@ test('⟳ 刷新按钮悬停显示上次刷新时间；刷新失败时说明显�
   const s = status()
   const at = Date.now() - 60000
   const time = new Date(at).toLocaleString()
-  const ok = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: true, scenario: 'main', added: [], changed: [], removed: [], cachedAt: at } })
+  const ok = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: true, branch: 'main', added: [], changed: [], removed: [], cachedAt: at } })
   assertClean(ok, 'sync cached')
   assert.ok(json(ok).includes(ZH.lastRefresh.replace('{time}', time)), '标题行 ⟳ 悬停应有上次刷新时间')
   assert.ok(json(ok).includes(ZH.recheck), '悬停仍提示这是重新检查')
   assert.ok(!json(ok).includes('dmmc-note'), '刷新成功时不显示失败提示')
-  const bad = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: false, neverPushed: false, scenario: 'main', added: ['a'], changed: [], removed: [], cachedAt: at, refreshError: 'boom' } })
+  const bad = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': false, 'SyncCard:1': { synced: false, neverPushed: false, branch: 'main', added: ['a'], changed: [], removed: [], cachedAt: at, refreshError: 'boom' } })
   assertClean(bad, 'sync stale')
   assert.ok(json(bad).includes(ZH.lastRefreshFailed.replace('{time}', time).replace('{err}', 'boom')), '刷新失败时应说明显示的是更早的结果')
-  // 仓库行 / 场景行不再各有 ⟳：整张卡片只有标题行那一个，点它同时刷新三者
+  // 仓库行 / 分支行不再各有 ⟳：整张卡片只有标题行那一个，点它同时刷新三者
   const repoTree = render('RepoRow', { ...base, status: s, eff: s.settings }, { 'RepoRow:0': [repo()], 'RepoRow:1': 'octocat/dsh-mm-config-repo' })
   assertClean(repoTree, 'repo row')
   assert.ok(!json(repoTree).includes('⟳'), '仓库行不应再有 ⟳')
-  const sc = render('ScenarioSection', { ...base, status: s, eff: s.settings }, { 'ScenarioSection:0': [{ name: 'main', branch: 'main', current: true, hasRemote: true }] })
-  assertClean(sc, 'scenarios row')
-  assert.ok(!json(sc).includes('⟳'), '场景行不应再有 ⟳')
-  const whole = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': { synced: true, scenario: 'main', added: [], changed: [], removed: [], cachedAt: at }, 'RepoRow:0': [repo()], 'ScenarioSection:0': [] })
+  const sc = render('BranchSection', { ...base, status: s, eff: s.settings }, { 'BranchSection:0': [{ name: 'main', current: true, hasRemote: true }] })
+  assertClean(sc, 'branches row')
+  assert.ok(!json(sc).includes('⟳'), '分支行不应再有 ⟳')
+  const whole = render('SyncCard', { ...base, status: s, eff: s.settings }, { 'SyncCard:0': true, 'SyncCard:1': { synced: true, branch: 'main', added: [], changed: [], removed: [], cachedAt: at }, 'RepoRow:0': [repo()], 'BranchSection:0': [] })
   const w = assertClean(whole, 'sync card open')
   assert.equal(w.buttons.filter((b) => b.length === 1 && b[0] === '⟳').length, 1, '整张云同步卡片只应有一个 ⟳')
   assert.ok(json(whole).includes(ZH.lastRefresh.replace('{time}', time)), '标题行 ⟳ 悬停显示上次刷新时间')
@@ -516,10 +849,10 @@ test('Gitee 模式：分段开关含 Gitee；未登录显示「登录 Gitee」+ 
   for (const k of [ZH.loginGitee, ZH.giteeSecret, ZH.secretMissing, ZH.giteeCallback.split('{url}')[0], 'http://127.0.0.1:53198/oauth/callback/gitee', ZH.oauthScopeNoteGitee.split('：')[0]]) assert.ok(text.includes(k), `应包含「${k}」`)
   assert.ok(!text.includes(ZH.loginGithub), 'Gitee 模式不显示登录 GitHub')
   const inS = status({ settings: settings({ mode: 'gitee' }), gitee: gitee({ authorized: true, secretConfigured: true, refreshable: true, user }) })
-  const tin = render('SyncCard', { ...base, status: inS, eff: inS.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [], 'ScenarioSection:0': [] })
+  const tin = render('SyncCard', { ...base, status: inS, eff: inS.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [], 'BranchSection:0': [] })
   const tinA = assertClean(tin, 'gitee in')
   const tinText = tinA.texts.join(' ')
-  for (const k of ['The Octocat', ZH.tokenAutoRenew, ZH.logout, ZH.repo, ZH.scenario, ZH.refreshPolicy]) assert.ok(tinText.includes(k), `应包含「${k}」`)
+  for (const k of ['The Octocat', ZH.tokenAutoRenew, ZH.logout, ZH.repo, ZH.branch, ZH.refreshPolicy]) assert.ok(tinText.includes(k), `应包含「${k}」`)
   assert.ok(!tinText.includes(ZH.secretMissing) && !tinText.includes(ZH.giteeSecret + ''), 'Secret 已配置时默认收起应用凭据')
   const gh = assertClean(render('SyncCard', { ...base, status: status({ github: { ...status().github, authorized: false, flow: { phase: 'idle' } } }), eff: status().settings }, { 'SyncCard:0': true }), 'github idle')
   assert.ok(gh.texts.join(' ').includes(ZH.loginGithub) && !gh.texts.join(' ').includes(ZH.loginGitee), 'GitHub 模式仍显示登录 GitHub')
@@ -532,7 +865,7 @@ test('切到 Gitee 时账号行是原地重渲染：还缺 Client Secret 就必�
   // 先停在 GitHub（Client ID 内置，不需要应用凭据），再点分段开关切到 Gitee：
   // useState 初值只在首次渲染生效，之后「缺不缺配置」变了，面板必须跟着当前状态走
   const gh = status()
-  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'ScenarioSection:0': [] })
+  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'BranchSection:0': [] })
   assert.ok(!audit(m.tree).texts.join(' ').includes(ZH.giteeSecret), 'GitHub 模式没有 Secret 输入')
   const missing = giteeStatus()
   const t2 = m.render({ ...base, status: missing, eff: missing.settings })
@@ -569,7 +902,7 @@ test('切换托管方时配置区按托管方重新挂载：GitHub 下的仓库�
   const gitee = (over = {}) => ({ appConfigured: true, appSource: 'builtin', defaultRepoName: 'dsh-mm-config-repo', authorized: true, secretConfigured: true, user: { login: 'gitee-user', name: 'Gitee User', avatar: '' }, callbackUrl: 'http://127.0.0.1:53198/oauth/callback/gitee', flow: { phase: 'idle' }, ...over })
   // 两边都已登录：GitHub 下仓库列表已加载并展开
   const gh = status({ settings: settings({ repoFullName: '' }) })
-  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'RepoRow:3': true, 'ScenarioSection:0': [] })
+  const m = mount('SyncCard', { ...base, status: gh, eff: gh.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [repo()], 'RepoRow:3': true, 'BranchSection:0': [] })
   assert.ok(assertClean(m.tree, 'github repos').texts.join(' ').includes(repo().fullName), 'GitHub 下显示 GitHub 的仓库列表')
   // 切到 Gitee：仓库行属于另一个托管方，必须重新读取，而不是沿用 GitHub 的列表
   const gi = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: gitee() })
@@ -584,13 +917,14 @@ test('切换托管方时配置区按托管方重新挂载：GitHub 下的仓库�
 function realRun(labels, setNotice = noop) {
   return async (label, job) => { labels.push(label); try { return await job() } catch (e) { setNotice({ kind: 'err', text: String(e && e.message || e) }); return null } }
 }
-/** fetch 桩：记录请求，按 URL 给出最小可用的响应（只覆盖登录相关的几个接口）；fail 里登记的接口片段按给定状态 / 响应失败。 */
+/** fetch 桩：记录请求，按 URL 给出最小可用的响应（只覆盖登录相关的几个接口）；fail 里登记的接口片段按给定状态 / 响应失败，respond 里登记的按给定 body 成功。 */
 function stubFetch() {
   const orig = globalThis.fetch
   const calls = []
   const f = {
     calls,
     fail: {}, // { [url 片段]: { status, body } }
+    respond: {}, // { [url 片段]: body }
     restore: () => { globalThis.fetch = orig },
   }
   globalThis.fetch = async (url, opts = {}) => {
@@ -599,6 +933,8 @@ function stubFetch() {
     const key = Object.keys(f.fail).find((k) => u.includes(k))
     if (key) return { ok: false, status: f.fail[key].status, headers: { get: () => null }, json: async () => f.fail[key].body }
     let body = {}
+    const hit = Object.keys(f.respond).find((k) => u.includes(k))
+    if (hit) body = f.respond[hit]
     if (u.includes('/oauth/begin')) body = { ok: true, authorizeUrl: 'https://gitee.com/oauth/authorize?client_id=x&state=s-1' }
     if (u.includes('/oauth/status')) body = { authorized: false, flow: { phase: 'pending' } }
     if (u.includes('/oauth/callback')) body = { ok: true, provider: 'gitee', phase: 'authorized' }
@@ -700,4 +1036,287 @@ test('Gitee 等待态（页面刷新后授权页地址会丢）：向宿主取�
       assert.equal(f.calls.filter((c) => c.url.includes('resume=1')).length, 1, '只有 Gitee 需要取回授权页地址')
     } finally { m2.unmount() }
   } finally { f.restore() }
+})
+
+test('Gitee 中转单点登录模式（connect）：不显示固定 IP、自动探测并在不可连时提示「应用服务器不可连」；缺 Token 时展示填写面板与「?」邮箱提示；保存后收起', async () => {
+  const giteeConn = (over = {}) => ({
+    authMode: 'connect',
+    connectConfigured: true,
+    connectUrlSource: 'builtin',
+    connectTokenConfigured: false,
+    connectReachable: true,
+    connectProbeError: null,
+    appConfigured: true,
+    secretConfigured: false,
+    defaultRepoName: 'dsh-mm-config-repo',
+    authorized: false,
+    flow: { phase: 'idle', mode: 'connect' },
+    ...over,
+  })
+  const sMissing = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: giteeConn() })
+  const t1 = render('SyncCard', { ...base, status: sMissing, eff: sMissing.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+  const text1 = assertClean(t1, 'gitee connect missing token').texts.join(' ')
+  for (const k of [ZH.loginGitee, ZH.connectTokenMissing, ZH.giteeModeConnect, ZH.giteeModeDirect, ZH.connectServer, ZH.connectReachable, ZH.connectReprobe, ZH.giteeConnectToken, ZH.saveConnectToken, ZH.testConnect]) {
+    assert.ok(text1.includes(k), `中转缺 Token 时应包含「${k}」`)
+  }
+  assert.ok(!json(t1).includes('39.96.114.109'), '界面不显示固定 IP 39.96.114.109')
+  assert.ok(!text1.includes('由中转服务端统一保存与调用'), '不再显示旧的中转凭据描述')
+  assert.ok(text1.includes('Device Flow') && text1.includes('服务器不会保存') && text1.includes('mm-bupt/dsh-mm-config-connect-server'), '应显示中转流转提醒与自建服务端仓库链接')
+  assert.ok(json(t1).includes('https://github.com/mm-bupt/dsh-mm-config-connect-server'), '自建服务端仓库应为可点击链接')
+  assert.ok(!text1.includes(ZH.saveSecret) && !text1.includes('127.0.0.1:53198'), '中转模式不展示 Client Secret 保存表单与 53198 回环提示')
+  assert.equal(buttonOf(t1, ZH.loginGitee).props.disabled, true, '没填鉴权 Token 时「登录 Gitee」禁用')
+  // 申请邮箱直接合在下方提醒条中（不再单放「?」按钮），含可点击 mailto 链接与复制邮箱按钮
+  assert.equal(buttonOf(t1, '?'), undefined, '不再单独放置「?」按钮')
+  assert.ok(text1.includes('dsh_mm_config@163.com') && text1.includes(ZH.copyEmail), '下方提醒条应直接包含申请邮箱与复制邮箱按钮')
+  assert.ok(json(t1).includes('mailto:dsh_mm_config@163.com'), '申请邮箱应为 mailto 链接')
+
+  // Token 已保存且服务可达：凭据已配置完成，默认折叠为「应用凭据 ▾」，点击可下拉展开、再点上缩收起
+  const fReady = stubFetch()
+  fReady.respond['/oauth/gitee/connect/probe'] = { ok: true, reachable: true, error: null }
+  try {
+    const sReady = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: giteeConn({ connectTokenConfigured: true, connectReachable: true }) })
+    const mReady = mount('SyncCard', { ...base, status: sReady, eff: sReady.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    try {
+      const text2 = assertClean(mReady.tree, 'gitee connect ready').texts.join(' ')
+      assert.ok(!text2.includes(ZH.connectTokenMissing) && !text2.includes(ZH.saveConnectToken), '已配置完成时默认折叠应用凭据')
+      assert.equal(buttonOf(mReady.tree, ZH.loginGitee).props.disabled, false, '有鉴权 Token 且可达时「登录 Gitee」可用')
+      const toggleClosed = buttonOf(mReady.tree, ZH.appCredentials)
+      assert.ok(toggleClosed && toggleClosed.props['aria-expanded'] === false, '默认折叠态「应用凭据」开关')
+      assert.equal(toggleClosed.props.title, ZH.showAppCredentials)
+      assert.ok(json(toggleClosed).includes('dmmc-chevron-ud') && !json(toggleClosed).includes('dmmc-chevron-up'), '折叠态应显示下拉箭头')
+      toggleClosed.props.onClick()
+      const opened = mReady.render()
+      assert.ok(assertClean(opened, 'gitee connect opened').texts.join(' ').includes(ZH.saveConnectToken), '点击「应用凭据」下拉展开面板')
+      const toggleOpen = buttonOf(opened, ZH.appCredentials)
+      assert.equal(toggleOpen.props['aria-expanded'], true)
+      assert.equal(toggleOpen.props.title, ZH.hideAppCredentials)
+      assert.ok(json(toggleOpen).includes('dmmc-chevron-up'), '展开态应显示上缩箭头')
+      toggleOpen.props.onClick()
+      const collapsedAgain = mReady.render()
+      assert.ok(!assertClean(collapsedAgain, 'gitee connect collapsed again').texts.join(' ').includes(ZH.saveConnectToken), '再次点击「应用凭据」上缩收起')
+    } finally { mReady.unmount() }
+  } finally { fReady.restore() }
+
+  // 已登录状态且凭据已配置完成：同样默认折叠为「应用凭据 ▾」，点开可查看/修改
+  const sAuthed = status({ settings: settings({ mode: 'gitee', repoFullName: 'octo/cfg' }), gitee: giteeConn({ authorized: true, connectTokenConfigured: true, connectReachable: true, user }) })
+  const tAuthed = render('SyncCard', { ...base, status: sAuthed, eff: sAuthed.settings }, { 'SyncCard:0': true, 'SyncCard:1': null, 'RepoRow:0': [], 'BranchSection:0': [] })
+  const textAuthed = assertClean(tAuthed, 'gitee connect authed').texts.join(' ')
+  assert.ok(textAuthed.includes('The Octocat') && !textAuthed.includes(ZH.saveConnectToken), '已登录且凭据就绪时默认折叠')
+  assert.equal(buttonOf(tAuthed, ZH.appCredentials).props['aria-expanded'], false)
+
+  // 首次进入（哪怕上次为不可连）不立即显示「应用服务器不可连」，先转圈探测；满超时失败后显示不可连；点「重新探测」立刻再转圈，失败后再显示不可连
+  const origFetch = globalThis.fetch
+  const probeCalls = []
+  let resolveProbe = null
+  globalThis.fetch = async (url) => {
+    const u = String(url)
+    if (u.includes('/oauth/gitee/connect/probe')) {
+      probeCalls.push(u)
+      return new Promise((resolve) => {
+        resolveProbe = (body) => resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => body })
+      })
+    }
+    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({}) }
+  }
+  try {
+    const sDown = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: giteeConn({ connectTokenConfigured: true, connectReachable: false, connectProbeError: '应用服务器不可连' }) })
+    const m = mount('SyncCard', { ...base, status: sDown, eff: sDown.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+    try {
+      // 首次渲染：探测尚未超时，显示转圈，不立即显示「应用服务器不可连」
+      const firstText = assertClean(m.tree, 'gitee connect probing first').texts.join(' ')
+      assert.ok(firstText.includes(ZH.connectProbing) && json(m.tree).includes('dmmc-spin'), '首次进入应先转圈探测')
+      assert.ok(!firstText.includes(ZH.connectUnreachable), '首次不可连前不立即显示「应用服务器不可连」')
+      assert.equal(buttonOf(m.tree, ZH.loginGitee).props.disabled, true, '探测中禁用登录')
+      assert.deepEqual(probeCalls, ['/dsh-mm-config/api/oauth/gitee/connect/probe'])
+
+      // 首次探测 6 秒超时返回不可连 → 显示「应用服务器不可连」与「重新探测」
+      resolveProbe({ ok: true, reachable: false, error: '应用服务器不可连' })
+      await tick(); await tick()
+      const afterFail = m.render()
+      const downText = assertClean(afterFail, 'gitee connect unreachable').texts.join(' ')
+      assert.ok(downText.includes(ZH.connectUnreachable) && downText.includes(ZH.connectReprobe), '探测超时后应明确提示「应用服务器不可连」并给重新探测按钮')
+      assert.equal(buttonOf(afterFail, ZH.loginGitee).props.disabled, true, '应用服务器不可连时「登录 Gitee」禁用')
+
+      // 点击「重新探测」→ 立即隐藏不可连、切回转圈；待新一轮超时后再显示不可连
+      buttonOf(afterFail, ZH.connectReprobe).props.onClick()
+      const reprobing = m.render()
+      const reprobingText = assertClean(reprobing, 'gitee connect reprobing').texts.join(' ')
+      assert.ok(reprobingText.includes(ZH.connectProbing) && json(reprobing).includes('dmmc-spin'), '重新探测时应先转圈')
+      assert.ok(!reprobingText.includes(ZH.connectUnreachable), '重新探测转圈期间不显示「应用服务器不可连」')
+      assert.deepEqual(probeCalls, ['/dsh-mm-config/api/oauth/gitee/connect/probe', '/dsh-mm-config/api/oauth/gitee/connect/probe?refresh=1'])
+
+      resolveProbe({ ok: true, reachable: false, error: '应用服务器不可连' })
+      await tick(); await tick()
+      const afterReprobe = m.render()
+      assert.ok(assertClean(afterReprobe, 'gitee connect still unreachable').texts.join(' ').includes(ZH.connectUnreachable), '重新探测超时后才再次显示「应用服务器不可连」')
+    } finally { m.unmount() }
+  } finally { globalThis.fetch = origFetch }
+
+  // 等待态：简洁单点登录提示，没有回环端口告警也没有手动粘贴框
+  const sPending = status({ settings: settings({ mode: 'gitee', repoFullName: '' }), gitee: giteeConn({ connectTokenConfigured: true, flow: { phase: 'pending', mode: 'connect' } }) })
+  const t3 = render('SyncCard', { ...base, status: sPending, eff: sPending.settings }, { 'SyncCard:0': true, 'SyncCard:1': null })
+  const text3 = assertClean(t3, 'gitee connect pending').texts.join(' ')
+  assert.ok(text3.includes(ZH.connectPendingHint) && text3.includes(ZH.loggingIn))
+  assert.ok(!text3.includes(ZH.manualCallbackHint) && !text3.includes(ZH.loopbackHint), '中转等待态不出现手动粘贴与 53198 回环提示')
+})
+
+test('在另一个设备应用：点导出生成加密文本并自动复制提示「已复制到剪切板」；支持复制 / 保存为 txt；读取 txt 或粘贴后可导入', async () => {
+  const f = stubFetch()
+  const EXPORTED = 'DSHMMC1:Q2lwaGVydGV4dA=='
+  f.respond['/config/export'] = { ok: true, text: EXPORTED, schemaVersion: 1, wireVersion: 1, fileName: 'dsh-mm-config-v1-20261213-063000.txt', config: {} }
+  f.respond['/config/import'] = { ok: true, schemaVersion: 1, settings: {} }
+  // 浏览器能力桩：剪切板、Blob URL 下载、execCommand 兜底
+  const copiedTexts = []
+  const downloads = []
+  let execCommandCalls = 0
+  const makeEl = (tag) => {
+    if (tag === 'a') {
+      const el = { href: '', download: '', style: {}, click() { downloads.push({ href: el.href, download: el.download }) }, remove() {} }
+      return el
+    }
+    if (tag === 'textarea') return { value: '', style: {}, select() {}, remove() {} }
+    return { style: {} }
+  }
+  fakeNavigator.clipboard = { writeText: async (text) => { copiedTexts.push(text) } }
+  fakeDocumentEl.createElement = (tag) => makeEl(tag)
+  fakeDocumentEl.body = { appendChild() {}, removeChild() {} }
+  fakeDocumentEl.execCommand = () => { execCommandCalls += 1; return true }
+  const origUrl = globalThis.URL
+  globalThis.URL = { createObjectURL: () => 'blob:mock', revokeObjectURL() {} }
+  try {
+    const notices = []
+    const labels = []
+    const m = mount('DeviceTransferCard', { ...base, run: realRun(labels), setNotice: (n) => notices.push(n) })
+    try {
+      // 初始态：有导出与导入配置按钮，未展开导入区（占位符是属性而非文本，按 json 检查）
+      const t0 = assertClean(m.tree, 'transfer idle').texts.join(' ')
+      assert.ok(t0.includes(ZH.transferExport) && t0.includes(ZH.transferImportToggle), '应有导出与导入配置按钮')
+      assert.ok(json(m.tree).includes(ZH.transferPassphrasePlaceholder), '密钥输入框占位说明默认密钥')
+      assert.ok(!t0.includes(ZH.transferImportApply), '导入区默认收起')
+
+      // 点「导出」→ POST /config/export → 自动复制到剪切板并提示
+      let from = f.calls.length
+      await buttonOf(m.tree, ZH.transferExport).props.onClick()
+      await tick(); await tick()
+      const exp = f.calls.slice(from).find((c) => c.url === '/dsh-mm-config/api/config/export')
+      assert.deepEqual(exp && [exp.method, exp.body], ['POST', {}], '空密钥时不传 passphrase（使用默认密钥）')
+      assert.deepEqual(copiedTexts, [EXPORTED], '导出后自动复制加密文本到剪切板')
+      assert.deepEqual(labels, ['config-export'])
+      assert.ok(notices.some((n) => n.kind === 'ok' && n.text === ZH.transferExportCopied), '提示已复制到剪切板')
+      const afterExport = m.render()
+      const expText = assertClean(afterExport, 'transfer exported').texts.join(' ')
+      const expJson = json(afterExport)
+      assert.ok(expJson.includes(EXPORTED) && expJson.includes('"readOnly":true'), '以只读文本域展示导出的加密文本')
+      assert.ok(expText.includes('v1'), '展示配置版本号')
+      for (const k of [ZH.transferCopy, ZH.transferSaveTxt, ZH.transferClose]) assert.ok(expText.includes(k), `导出后应有「${k}」按钮`)
+      assert.ok(notices.some((n) => n.kind === 'ok' && n.text === ZH.transferExportCopied), '提示已复制到剪切板')
+
+      // 「复制」再次复制；「保存为 txt」触发下载（文件名 = 导出端返回的 txt 名，内容 = 加密文本）
+      await buttonOf(afterExport, ZH.transferCopy).props.onClick()
+      await tick()
+      assert.deepEqual(copiedTexts, [EXPORTED, EXPORTED], '复制按钮再次复制')
+      assert.ok(notices.some((n) => n.text === ZH.transferCopied))
+      buttonOf(afterExport, ZH.transferSaveTxt).props.onClick()
+      assert.equal(downloads.length, 1, '保存为 txt 应触发一次下载')
+      assert.equal(downloads[0].download, 'dsh-mm-config-v1-20261213-063000.txt')
+      assert.ok(String(downloads[0].href).startsWith('blob:'), '通过 Blob URL 下载')
+      assert.ok(notices.some((n) => n.text === ZH.transferSavedTxt.replace('{file}', 'dsh-mm-config-v1-20261213-063000.txt')))
+
+      // 剪切板不可用时回退 execCommand('copy') 仍能复制成功
+      fakeNavigator.clipboard = undefined
+      await buttonOf(afterExport, ZH.transferCopy).props.onClick()
+      await tick()
+      assert.equal(execCommandCalls, 1, '无 navigator.clipboard 时回退 execCommand')
+      assert.deepEqual(copiedTexts, [EXPORTED, EXPORTED])
+      fakeNavigator.clipboard = { writeText: async (text) => { copiedTexts.push(text) } }
+
+      // 展开「导入配置」→ 粘贴文本 → 应用导入
+      buttonOf(afterExport, ZH.transferImportToggle).props.onClick()
+      const importOpenTree = m.render()
+      assert.ok(json(importOpenTree).includes('dmmc-textarea'))
+      assert.ok(assertClean(importOpenTree, 'transfer import open').texts.join(' ').includes(ZH.transferImportApply))
+      assert.equal(buttonOf(importOpenTree, ZH.transferImportApply).props.disabled, true, '未粘贴内容时应用导入禁用')
+      const ta = findNodes(importOpenTree, (n) => n.type === 'textarea')[1]
+      ta.props.onChange({ target: { value: EXPORTED } })
+      const withText = m.render()
+      assert.equal(buttonOf(withText, ZH.transferImportApply).props.disabled, false)
+      from = f.calls.length
+      await buttonOf(withText, ZH.transferImportApply).props.onClick()
+      await tick(); await tick()
+      const imp = f.calls.slice(from).find((c) => c.url === '/dsh-mm-config/api/config/import')
+      assert.deepEqual(imp && [imp.method, imp.body], ['POST', { text: EXPORTED }], '导入提交粘贴的文本')
+      assert.deepEqual(labels, ['config-export', 'config-import'])
+      assert.ok(notices.some((n) => n.kind === 'ok' && n.text === ZH.transferImported.replace('{v}', '1')), '导入成功提示按版本号展示')
+    } finally { m.unmount() }
+  } finally {
+    delete fakeNavigator.clipboard
+    delete fakeDocumentEl.createElement
+    delete fakeDocumentEl.body
+    delete fakeDocumentEl.execCommand
+    globalThis.URL = origUrl
+    f.restore()
+  }
+})
+
+test('新版 Client 适配：locale 注册随卸载清理、设置导航图标跟随 size、更新浮层带 data-window-drag-exclude、智能合并打开会话后调用 close()', async () => {
+  const disposers = []
+  const localeDisposed = []
+  const registered = new Map()
+  mod.exports.apply({
+    effect(fn) { const d = fn(); if (typeof d === 'function') disposers.push(d) },
+    locale: {
+      register(_ns, lang) { return () => { localeDisposed.push(lang) } },
+      bind: () => (k) => ZH[k] ?? k,
+    },
+    slots: {
+      inject: (_key, factory) => factory(),
+      register: (meta, Comp) => { registered.set(meta.name, Comp); return () => {} },
+    },
+    get: () => null,
+  })
+  // 1) settings.section.icon 跟随宿主传入的 size
+  const IconComp = registered.get('settings.section.icon')
+  assert.ok(IconComp, '应注册 settings.section.icon')
+  const icon20 = IconComp({ size: 20, active: true })
+  assert.equal(icon20.props.width, 20)
+  assert.equal(icon20.props.height, 20)
+  const iconDefault = IconComp({})
+  assert.equal(iconDefault.props.width, 16)
+  // 2) shell.overlay 浮层带 data-window-drag-exclude（macOS Desktop 窗口拖动排除）
+  const bus = mod.exports.__updateNoticeBus
+  bus.sync(true, { repo: 'octo/cfg', branch: 'main', commit: 'abc1234', total: 2 })
+  try {
+    const overlay = render('UpdateNoticeOverlay', { t: base.t })
+    assert.equal(overlay.props['data-window-drag-exclude'], '')
+  } finally {
+    bus.sync(false, null)
+  }
+  // 3) 卸载时清理 locale 注册，防止 HMR 重载冲突
+  for (const d of disposers) d()
+  assert.deepEqual(localeDisposed.sort(), ['en', 'zh'])
+  // 4) 智能合并跳转成功后调用 close()（关闭设置弹窗或离开插件配置视图），失败时不调用
+  const f = stubFetch()
+  const origConfirm = globalThis.confirm
+  const setOpen = mod.exports.__setOpenSessionImpl
+  try {
+    globalThis.confirm = () => true
+    f.respond['/sync/check'] = { synced: false, neverPushed: false, branch: 'main', added: ['a'], changed: [], removed: [] }
+    f.respond['/merge/begin'] = { ok: true, sessionId: 'session-merge-close' }
+    const s = status({ merge: { supported: true, reason: null, sessions: 0 } })
+    let closed = 0
+    setOpen(async () => true)
+    const mOk = mount('SyncCard', { ...base, run: realRun([], () => {}), setNotice: () => {}, status: s, eff: s.settings, close: () => { closed++ } }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(mOk.render(), ZH.mergeNow).props.onClick()
+      assert.equal(closed, 1, '打开合并会话成功后应调用 close()')
+    } finally { mOk.unmount() }
+    setOpen(async () => false)
+    const mFail = mount('SyncCard', { ...base, run: realRun([], () => {}), setNotice: () => {}, status: s, eff: s.settings, close: () => { closed++ } }, { 'SyncCard:0': false })
+    try {
+      await tick(); await tick()
+      await buttonOf(mFail.render(), ZH.mergeNow).props.onClick()
+      assert.equal(closed, 1, '打开合并会话失败时不应调用 close()')
+    } finally { mFail.unmount() }
+  } finally { globalThis.confirm = origConfirm; setOpen(null); f.restore() }
 })

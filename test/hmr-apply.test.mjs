@@ -193,7 +193,7 @@ test('预览计划按文件标注生效方式：组合文件 + HMR 可用 → li
   r = await B.api('GET', P + '/sync/preview')
   assert.equal(r.status, 200, r.text)
   assert.deepEqual(effectOf(r.json.plan), { 'profiles/web/cordis.patch.yml': 'live', 'profiles/web/cordis.yml': 'live', 'settings.yaml': 'restart' })
-  r = await B.api('POST', P + '/scenario/preview', { scenario: 'main' })
+  r = await B.api('POST', P + '/branch/preview', { branch: 'main' })
   assert.equal(r.status, 200, r.text)
   assert.deepEqual(effectOf(r.json.plan), { 'profiles/web/cordis.patch.yml': 'live', 'profiles/web/cordis.yml': 'live', 'settings.yaml': 'restart' })
   // 相同的文件标 none

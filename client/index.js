@@ -7,9 +7,12 @@
  *  - 文案走 locale 注册表（zh / en）
  *  - 与 Host 的交互全部是同源 fetch('/dsh-mm-config/api/...')；
  *    token 只写不回读（状态接口只给 authorized / hasGitToken）
- *  - 云同步卡片布局：标题行 = 同步方式 + 同步状态 + 同步按钮 + 「配置」折叠开关；
- *    配置区默认收起，展开后按「登录 → 仓库 → 场景」排列，可随时修改。
+ *  - 云同步卡片布局：标题行 = 同步方式 + 同步状态 + 同步按钮（推送 / 恢复 / 智能合并）+ 「配置」折叠开关；
+ *    配置区默认收起，展开后按「登录 → 仓库 → 分支」排列，可随时修改。
  *    任何执行中的操作都在标题行下方显示转圈 + 正在做什么。
+ *  - 智能合并：按钮只负责发起（POST /merge/begin）和跳转——宿主创建一个无工作区的创造模式会话并把
+ *    两份配置的路径发进去，合并本身（apply 提交 → 询问 → sync 同步）在那个会话里完成。
+ *  - 每次同步成功宿主都会在云端提交上打一个 git 标签并记下版本，概览里显示「同步版本」。
  */
 
 let __React = null
@@ -39,27 +42,7 @@ const ZH = {
   gitMissing: '找不到 git',
   lastResult: '最近结果',
   never: '从未',
-  // 备份
-  backup: '备份与导出',
-  backupDesc: '把配置类文件（settings.yaml、各 profile 的插件清单与配置、skills 等）打成 zip。',
-  snapshotNow: '立即快照',
-  exportZip: '导出备份（下载 zip）',
-  snapshots: '本地快照',
-  noSnapshots: '还没有快照',
-  restore: '恢复',
-  download: '下载',
-  deleteIt: '删除',
-  restoreConfirm: '恢复前会自动为当前配置拍一份安全快照。确定恢复快照「{name}」吗？（profile 组合文件自动热生效，其它文件重启后生效）',
-  deleteConfirm: '确定删除快照「{name}」？该操作不可撤销。',
-  restored: '已恢复 {n} 个文件（安全快照：{snap}）。{outcome}',
-  // 导入
-  importTitle: '导入备份',
-  importDesc: '选择本插件导出的 zip 备份包，先预览文件清单与影响，确认后写入（写入前自动拍安全快照；profile 组合文件自动热生效，其它文件重启后生效）。',
-  pickFile: '选择备份包…',
-  importPlan: '导入预览',
-  importApply: '确认导入',
-  importCancel: '取消',
-  imported: '已导入 {n} 个文件（安全快照：{snap}）。{outcome}',
+  // 回写预览（云同步恢复 / 切换分支）
   planNew: '新增',
   planOverwrite: '覆盖',
   planSame: '相同',
@@ -71,16 +54,15 @@ const ZH = {
   effectSummary: '{live} 个文件热生效，{restart} 个需重启',
   effectSummaryAllLive: '全部 {live} 个文件热生效，无需重启',
   effectSummaryAllRestart: '全部 {restart} 个文件需重启 dsh 生效',
-  files: '个文件',
   // 同步（标题行）
   sync: '云同步',
-  syncDesc: '场景分支的 config/ 目录就是配置本身：推送把本机配置写进去，恢复把它写回本机；多台设备同步同一个场景即共享同一份配置。恢复/切换前一律自动拍安全快照。',
+  syncDesc: '分支的 config/ 目录就是配置本身：推送把本机配置写进去，恢复把它写回本机；多台设备同步同一个分支即共享同一份配置。恢复/切换前一律自动拍安全快照。',
   syncMode: '同步方式',
   modeOff: '不启用',
   modeUrl: 'Git 仓库（URL）',
   modeGithub: 'GitHub',
   modeGitee: 'Gitee',
-  modeSwitchConfirm: '切换同步方式会断开当前已配置的仓库与场景。确定切换到「{mode}」吗？',
+  modeSwitchConfirm: '切换同步方式会断开当前已配置的仓库与分支。确定切换到「{mode}」吗？',
   syncConfig: '配置',
   hideConfig: '收起配置',
   stUnconfigured: '未配置',
@@ -94,16 +76,21 @@ const ZH = {
   pullNow: '恢复',
   pushDone: '推送完成（{n} 个文件）',
   pushNoChanges: '云端已是最新，无需推送',
-  pullConfirm: '将用场景「{name}」的云端配置覆盖本地，恢复前自动拍安全快照。确定继续？（profile 组合文件自动热生效，其它文件重启后生效）',
+  pullConfirm: '将用分支「{name}」的云端配置覆盖本地，恢复前自动拍安全快照。确定继续？（profile 组合文件自动热生效，其它文件重启后生效）',
   recheck: '重新检查',
   configureFirst: '请先展开配置完成连接',
   loadingRepos: '加载仓库中…',
   // 刷新策略（缓存 + 后台定时刷新）
-  refreshPolicy: '刷新配置',
+  refreshPolicy: '刷新',
   refreshManual: '手动刷新',
   refreshAuto: '自动刷新',
   refreshEveryMinutes: '分钟刷新',
-  autoRefreshHint: '打开设置页直接显示缓存，后台按间隔刷新同步状态、场景与仓库列表；选手动刷新则只用标题行的 ⟳ 手动刷新（一次刷新全部三项，悬停可见上次刷新时间）。改动同步状态的操作（推送 / 恢复 / 切换 / 选仓库）会自动更新。改动即保存。',
+  notifyRemoteUpdate: '更新提醒',
+  notifyRemoteUpdateHint: '开启后，刷新（自动或手动）检测到远端有新提交时会弹出提醒（默认关闭）。',
+  settingNeedsRestart: '宿主加载的还是升级前的插件代码，暂不支持该设置项：请重启 dsh 后再试。',
+  remoteUpdateTitle: '云端配置有更新',
+  remoteUpdateBody: '分支「{branch}」有新的云端提交（{commit}，{n} 处差异），可前往「设置 → 配置管理」恢复或智能合并。',
+  autoRefreshHint: '打开设置页直接显示缓存，后台按间隔刷新同步状态、分支与仓库列表；选手动刷新则只用标题行的 ⟳ 手动刷新（一次刷新全部三项，悬停可见上次刷新时间）。改动同步状态的操作（推送 / 恢复 / 切换 / 选仓库）会自动更新。改动即保存。',
   resetDefault: '恢复默认值（{n} 分钟）',
   refreshInvalid: '刷新间隔须为 5–1440 的整数，已恢复为上次保存的值',
   lastRefresh: '上次刷新：{time}（点击强制刷新）',
@@ -114,22 +101,19 @@ const ZH = {
   busyGeneric: '处理中',
   busyPush: '推送到云端',
   busyPull: '从云端恢复',
+  busyMerge: '准备智能合并',
   busyPreview: '读取云端配置',
   busyCheck: '检查同步状态',
-  busyScenarios: '读取场景列表',
-  busySwitch: '切换场景',
+  busyBranches: '读取分支列表',
+  busySwitch: '切换分支',
   busyRepos: '加载仓库列表',
   busyRepoCreate: '创建仓库',
   busyRepoSelect: '切换仓库',
   busyLogin: '发起登录',
   busyLogout: '退出登录',
   busySave: '保存设置',
-  busySnapshot: '打快照',
-  busyExport: '导出备份',
-  busyImport: '导入备份',
   busyConnect: '测试连接',
   busyMode: '切换同步方式',
-  busyRestore: '恢复快照',
   busyGenericAction: '处理',
   busyWait: '上一个操作（{label}）仍在进行，请等待它完成或刷新页面',
   requestTimeout: '请求超时（{s} 秒），宿主可能正忙，请稍后重试',
@@ -153,7 +137,7 @@ const ZH = {
   // GitHub 登录（Device Flow）
   stepLogin: '登录',
   stepRepo: '仓库',
-  stepScenario: '场景',
+  stepBranch: '分支',
   loginGithub: '登录 GitHub',
   loginGitee: '登录 Gitee',
   openGitee: '打开 Gitee 授权页',
@@ -167,6 +151,30 @@ const ZH = {
   secretMissing: '尚未填写 Gitee 应用的 Client Secret（换令牌与续期都必须带它），请在下方填写。',
   giteeSecretHint: 'Client Secret 只存本机凭据库，不进设置 / 备份 / 仓库。',
   giteeCallback: 'Gitee 应用的「回调地址」必须与它完全一致：{url}',
+  giteeAuthMode: '登录方式',
+  giteeModeConnect: '中转单点登录',
+  giteeModeDirect: '自建应用直连',
+  connectServer: '应用服务器',
+  connectProbing: '正在探测应用服务器…',
+  connectReachable: '应用服务器已连接',
+  connectUnreachable: '应用服务器不可连',
+  connectReprobe: '重新探测',
+  giteeConnectToken: '鉴权 Token',
+  connectTokenEmpty: '填入管理员生成的 Token',
+  connectTokenConfigured: '已保存（重新填写可覆盖）',
+  saveConnectToken: '保存 Token',
+  clearConnectToken: '清除',
+  connectTokenSaved: '鉴权 Token 已保存',
+  connectTokenCleared: '鉴权 Token 已清除',
+  connectTokenMissing: '尚未填写鉴权 Token，无法登录。请在下方填写。',
+  connectTokenApplyHint: '可通过向 {email} 发送申请邮件获取鉴权 Token',
+  copyEmail: '复制邮箱',
+  emailCopied: '已复制邮箱：{email}',
+  testConnect: '测试连接',
+  connectTestOk: '连接正常（Token：{name}），服务端 Gitee 应用已就绪',
+  connectTestNotReady: '连接正常（Token：{name}），但管理员尚未在后台配置 Gitee 应用的 Client ID / Client Secret',
+  connectNotice: '提醒：由于 Gitee 不支持 GitHub Device Flow 功能，需通过服务器跳转的方式进行登录，认证信息会流转到服务器上，服务器不会保存。可使用 {repo} 自行搭建服务器。',
+  connectPendingHint: '已打开单点登录页，请在浏览器完成 Gitee 授权；授权成功后这里会自动登录，无需本机回调端口或手动粘贴回调地址。',
   loopbackHint: '已在本机 127.0.0.1:53198 等待 Gitee 回调；浏览器需与 dsh 在同一台机器。完成授权后这里会自动登录。',
   loopbackHintRemote: 'dsh 正在它所在的机器上等待 Gitee 回调（127.0.0.1:53198）。回调地址指向的是浏览器所在的电脑：本页面经 {origin} 打开，浏览器多半在另一台机器上，授权后跳转到的回调页会显示「无法访问」——这是正常的，按下方提示手动完成登录即可。',
   manualCallbackHint: '浏览器打不开回调地址？回到 Gitee 授权后跳转到的那个页面，复制地址栏里的完整地址（或其中的 code），粘贴到这里，点「完成登录」。',
@@ -175,6 +183,8 @@ const ZH = {
   busyCompleteLogin: '完成登录',
   manualCallbackNeedsRestart: '宿主还不支持手动完成登录（dsh 加载的还是升级前的插件代码）：请重启 dsh 后再试。',
   appCredentials: '应用凭据',
+  showAppCredentials: '展开应用凭据',
+  hideAppCredentials: '收起应用凭据',
   clientIdHint: 'Client ID 不是机密（Device Flow 无 secret）；需要自建应用时再填，平时用内置即可。',
   loggingIn: '等待你在浏览器完成授权…',
   deviceIntro: '在打开的 GitHub 页面输入这个一次性代码并授权（{min} 分钟内有效）：',
@@ -197,7 +207,6 @@ const ZH = {
   repo: '仓库',
   repoHint: '默认 {name}。输入即可筛选已有仓库；输入账号下不存在的名字可直接新建（owner/repo 或只打名字建在自己名下）。',
   repoFilterPlaceholder: '输入以筛选仓库，或直接输入新仓库名',
-  repoCountFiltered: '{n} / {total} 个仓库',
   repoMoreItems: '还有 {n} 个未显示，继续输入以筛选',
   useRepo: '使用该仓库',
   repoInUse: '同步仓库：{name}',
@@ -214,45 +223,43 @@ const ZH = {
   publicBadge: '公开',
   privateBadge: '私有',
   repoLoadFailed: '仓库列表加载失败：{err}',
-  repoCount: '{n} 个仓库',
-  // 场景
-  scenario: '应用场景',
-  scenarioDesc: '每个场景对应仓库的一个分支（main 或 release/场景名），保存一份配置；默认场景为 main。',
-  scenarioCurrent: '当前场景：{name}',
-  scenarioInheritHint: '新场景默认继承「当前场景」的配置：以所选场景的分支为起点创建新分支，本地配置保持不变。',
-  newScenarioBtn: '＋ 新建场景',
-  scenarioName: '场景名（字母、数字、- _ .）',
-  inheritFrom: '继承自',
-  createScenario: '创建',
-  cancelCreate: '取消',
-  switchTo: '切换',
+  // 分支（可输入筛选的组合框，与仓库行同款）
+  branchDesc: '每个分支保存一份配置（config/ 目录）；默认分支为 main。',
+  branchFilterPlaceholder: '输入以筛选分支，或直接输入新分支名',
+  branchCurrent: '当前分支：{name}',
+  useBranch: '使用该分支',
+  branchNewOther: '新建其它分支…',
+  branchMissingHint: '仓库里还没有分支「{name}」，可以直接创建。',
+  branchInheritHint: '新分支默认基于「当前分支」创建并推送，本地配置保持不变。',
+  inheritFrom: '基于分支',
+  createBranchBtn: '创建并使用',
   currentBadge: '当前',
   noRemote: '尚未推送',
-  scenarioCreated: '已创建场景「{s}」（分支 {b}）{pushed}',
+  branchCreated: '已创建分支「{b}」{pushed}',
   branchPushed: '，已推送到远端',
   branchPending: '，远端分支将在首次推送时创建',
-  scenarioListFailed: '场景列表加载失败：{err}',
+  branchListFailed: '分支列表加载失败：{err}',
   // 切换闸门
   unsyncedTitle: '本地配置尚未同步',
-  unsyncedNever: '当前本地配置还没有同步到场景「{name}」。切换前需要先把现有本地配置同步（推送）或放弃。',
-  unsyncedChanges: '当前本地配置相对场景「{name}」有 {n} 处未同步的更改（新增 {a} · 修改 {c} · 云端多出 {r}）。切换前需要先同步（推送）或放弃。',
+  unsyncedNever: '当前本地配置还没有同步到分支「{name}」。切换前需要先把现有本地配置同步（推送）或放弃。',
+  unsyncedChanges: '当前本地配置相对分支「{name}」有 {n} 处未同步的更改（新增 {a} · 修改 {c} · 云端多出 {r}）。切换前需要先同步（推送）或放弃。',
   gateSync: '立即同步，然后继续',
-  gateSyncHint: '把本地配置推送到当前场景「{name}」，再继续切换。',
+  gateSyncHint: '把本地配置推送到当前分支「{name}」，再继续切换。',
   gateDiscard: '放弃本地更改，继续',
-  gateDiscardHint: '本地未同步的更改不会上传；若目标场景含配置，将用它覆盖本地（写前自动拍安全快照，可随时恢复）。',
+  gateDiscardHint: '本地未同步的更改不会上传；若目标分支含配置，将用它覆盖本地（写前自动拍安全快照，可随时恢复）。',
   gateCancel: '取消',
   gateDiscardConfirm: '将放弃本地未同步的更改并继续。切换前会自动拍一份安全快照，可随时恢复。确定继续？',
   // 切换预览 / 恢复预览
-  switchPreview: '切换到场景「{s}」',
-  restorePreview: '从场景「{name}」恢复',
-  targetNoBackup: '目标场景还没有任何配置：切换后本地配置保持不变，之后的推送会写入该场景。',
-  applyFromScenario: '将用场景「{s}」的云端配置覆盖本地（写前自动拍安全快照；profile 组合文件自动热生效，其它文件重启后生效）。',
+  switchPreview: '切换到分支「{b}」',
+  restorePreview: '从分支「{name}」恢复',
+  targetNoBackup: '目标分支还没有任何配置：切换后本地配置保持不变，之后的推送会写入该分支。',
+  applyFromBranch: '将用分支「{b}」的云端配置覆盖本地（写前自动拍安全快照；profile 组合文件自动热生效，其它文件重启后生效）。',
   confirmSwitch: '确认切换',
   confirmPull: '确认恢复',
-  switched: '已切换到场景「{s}」{applied}',
+  switched: '已切换到分支「{b}」{applied}',
   switchedApplied: '，并回写 {n} 个文件（安全快照：{snap}）{outcome}',
   switchedKept: '，本地配置保持不变',
-  pulled: '已从场景「{name}」恢复 {n} 个文件（安全快照：{snap}）。{outcome}',
+  pulled: '已从分支「{name}」恢复 {n} 个文件（安全快照：{snap}）。{outcome}',
   // 回写后的生效方式（宿主 HMR）
   restartRequired: '重启后生效',
   hmrLive: 'profile 组合已通过 HMR 热生效，无需重启',
@@ -261,17 +268,50 @@ const ZH = {
   hmrRestartReason: '需重启 dsh 生效（{reason}）',
   hmrUnavailable: '重启后生效（HMR 未启用）',
   hmrFailed: '热生效失败：{err}；可重启 dsh 使其生效',
-  pullNoBackup: '云端场景「{name}」还没有配置，先推送一次。',
-  // 范围
-  scope: '备份范围',
-  includeCred: '包含凭据库（.credentials.yaml）',
-  includeCredWarn: '开启后备份包/云端会包含各服务商令牌。仓库必须是私有的，请谨慎开启（开启后不允许使用公开仓库）。',
-  extraIncludes: '额外包含（glob，一行一个）',
-  extraExcludes: '额外排除（glob，一行一个）',
-  saveScope: '保存范围设置',
-  viewFiles: '查看当前备份文件清单',
-  hideFiles: '收起清单',
-  skippedFiles: '已跳过',
+  pullNoBackup: '云端分支「{name}」还没有配置，先推送一次。',
+  // 智能合并（标题行第三个按钮：开一个无工作区的创造模式会话，让助手合并本机与云端配置）
+  mergeNow: '智能合并',
+  mergeTitle: '本机和云端都有改动时，开一个会话让助手把两份配置合起来——不覆盖任何一方。助手提交后问你同不同意同步。',
+  mergeConfirm: '「智能合并」会新建一个会话（分支「{name}」），由助手对比并合并本机与云端配置，经你确认后才会同步。确定继续吗？',
+  mergeSynced: '本机与云端已一致，无需合并',
+  mergeNever: '云端还没有配置，先推送一次',
+  mergeUnsupported: '智能合并不可用：{reason}',
+  mergeNeedsRestart: '宿主加载的还是升级前的插件代码，不支持智能合并：请重启 dsh 后再试。',
+  mergeSessionTitle: '合并配置 · {name} · {time}',
+  mergeStarted: '已创建合并会话，正在打开——接下来在那个会话里完成合并。',
+  mergeOpenFailed: '合并会话已创建（{id}），但没能自动打开：请在左侧会话列表的「未分组」里找到它继续。',
+  // 同步版本（本机配置上次同步到的云端版本 = 一个 git 标签）
+  syncVersion: '同步版本',
+  syncVersionHint: '本机这份配置上次同步到的云端版本。它是云端仓库里的一个 git 标签：git tag -l "dsh-mm-config/*" 列出全部版本，git diff <标签A> <标签B> 比较两个版本；智能合并以它为三方合并的基准。',
+  versionTime: '版本时间',
+  versionTimeHint: '本机当前使用版本的创建时间',
+  latestVersionTime: '最新版本时间',
+  latestVersionTimeHint: '远端当前分支最新版本的创建时间',
+  refreshTime: '刷新时间',
+  refreshTimeHint: '上次从远端查询刷新同步状态的时间',
+  noSyncVersion: '这份本机配置还没同步过',
+  versionTag: '版本 {tag}',
+  syncTagFailed: '版本标签没打上（{err}）',
+  // 在另一个设备应用（跨设备配置导出 / 导入）
+  transferTitle: '在另一个设备应用',
+  transferDesc: '导出当前模块的同步配置（含版本号、加密存储，不含实际同步文件与登录令牌）；在新设备导入并完成登录鉴权后即可同步。',
+  transferPassphrasePlaceholder: '加密密钥（留空默认 dsh-mm-config）',
+  transferExport: '导出',
+  transferExportCopied: '配置文本已生成并复制到剪切板',
+  transferExportReady: '配置文本已生成，请手动复制或保存为 txt',
+  transferCopy: '复制',
+  transferCopied: '已复制到剪切板',
+  transferSaveTxt: '保存为 txt',
+  transferSavedTxt: '已保存为 {file}',
+  transferClose: '收起',
+  transferImportToggle: '导入配置',
+  transferImportPlaceholder: '粘贴从另一台设备导出的配置文本（DSHMMC1:…），或点击下方「从文件读取」',
+  transferLoadTxt: '从文件读取',
+  transferImportApply: '应用导入配置',
+  transferImported: '已导入 v{v} 模块配置，请在上方完成登录鉴权后同步',
+  transferReadFileFailed: '读取文件失败：{err}',
+  busyConfigExport: '导出配置',
+  busyConfigImport: '导入配置',
   // 通用
   refresh: '刷新',
   retry: '重试',
@@ -287,25 +327,6 @@ const EN = {
   gitMissing: 'git not found',
   lastResult: 'Last result',
   never: 'never',
-  backup: 'Backup & export',
-  backupDesc: 'Packs config-class files (settings.yaml, per-profile plugin manifests and config, skills, …) into a zip.',
-  snapshotNow: 'Snapshot now',
-  exportZip: 'Export backup (download zip)',
-  snapshots: 'Local snapshots',
-  noSnapshots: 'No snapshots yet',
-  restore: 'Restore',
-  download: 'Download',
-  deleteIt: 'Delete',
-  restoreConfirm: 'A safety snapshot of the current config is taken first. Restore snapshot "{name}"? (Profile composition files apply live; other files need a restart.)',
-  deleteConfirm: 'Delete snapshot "{name}"? This cannot be undone.',
-  restored: 'Restored {n} files (safety snapshot: {snap}). {outcome}',
-  importTitle: 'Import backup',
-  importDesc: 'Pick a zip produced by this plugin, preview its files and impact, then confirm to write (a safety snapshot is taken first; profile composition files apply live, other files need a restart).',
-  pickFile: 'Choose backup…',
-  importPlan: 'Import preview',
-  importApply: 'Apply import',
-  importCancel: 'Cancel',
-  imported: 'Imported {n} files (safety snapshot: {snap}). {outcome}',
   planNew: 'new',
   planOverwrite: 'overwrite',
   planSame: 'same',
@@ -316,15 +337,14 @@ const EN = {
   effectSummary: '{live} file(s) apply live, {restart} need a restart',
   effectSummaryAllLive: 'All {live} file(s) apply live, no restart needed',
   effectSummaryAllRestart: 'All {restart} file(s) need a dsh restart',
-  files: 'files',
   sync: 'Cloud sync',
-  syncDesc: 'The config/ directory of a scenario branch is the config itself: push writes your local config there, restore writes it back; devices sharing a scenario share one config. A safety snapshot is taken before any restore or switch.',
+  syncDesc: 'The config/ directory of a branch is the config itself: push writes your local config there, restore writes it back; devices sharing a branch share one config. A safety snapshot is taken before any restore or switch.',
   syncMode: 'Sync mode',
   modeOff: 'Off',
   modeUrl: 'Git repo (URL)',
   modeGithub: 'GitHub',
   modeGitee: 'Gitee',
-  modeSwitchConfirm: 'Switching the sync mode disconnects the configured repository and scenario. Switch to "{mode}"?',
+  modeSwitchConfirm: 'Switching the sync mode disconnects the configured repository and branch. Switch to "{mode}"?',
   syncConfig: 'Configure',
   hideConfig: 'Hide settings',
   stUnconfigured: 'Not configured',
@@ -338,7 +358,7 @@ const EN = {
   pullNow: 'Restore',
   pushDone: 'Pushed ({n} files)',
   pushNoChanges: 'Cloud is already up to date',
-  pullConfirm: 'Local files will be overwritten with the cloud config of scenario "{name}"; a safety snapshot is taken first. Continue? (Profile composition files apply live; other files need a restart.)',
+  pullConfirm: 'Local files will be overwritten with the cloud config of branch "{name}"; a safety snapshot is taken first. Continue? (Profile composition files apply live; other files need a restart.)',
   recheck: 'Re-check',
   configureFirst: 'Expand Configure to finish the connection first',
   loadingRepos: 'Loading repositories…',
@@ -346,7 +366,12 @@ const EN = {
   refreshManual: 'Manual refresh',
   refreshAuto: 'Auto refresh',
   refreshEveryMinutes: 'minutes',
-  autoRefreshHint: 'Opening settings shows cached data; the background refreshes sync status, scenarios and the repo list on an interval. Pick Manual refresh to use only the ⟳ in the header (one click refreshes all three; hover for the last refresh time). Operations that change sync state (push / restore / switch / pick repo) still update it automatically. Changes are saved immediately.',
+  notifyRemoteUpdate: 'Update alerts',
+  notifyRemoteUpdateHint: 'When enabled, show a reminder whenever a refresh (auto or manual) detects new remote commits (off by default).',
+  settingNeedsRestart: 'The host is still running plugin code from before this upgrade and does not recognize this setting yet: restart dsh and try again.',
+  remoteUpdateTitle: 'Cloud config updated',
+  remoteUpdateBody: 'Branch "{branch}" has a new cloud commit ({commit}, {n} change(s)). Open Settings → Config manager to restore or smart merge.',
+  autoRefreshHint: 'Opening settings shows cached data; the background refreshes sync status, branches and the repo list on an interval. Pick Manual refresh to use only the ⟳ in the header (one click refreshes all three; hover for the last refresh time). Operations that change sync state (push / restore / switch / pick repo) still update it automatically. Changes are saved immediately.',
   resetDefault: 'Reset to default ({n} min)',
   refreshInvalid: 'The interval must be an integer from 5 to 1440 minutes; restored the saved value',
   lastRefresh: 'Last refreshed: {time} (click to force refresh)',
@@ -356,22 +381,19 @@ const EN = {
   busyGeneric: 'processing',
   busyPush: 'pushing to cloud',
   busyPull: 'restoring from cloud',
+  busyMerge: 'preparing smart merge',
   busyPreview: 'reading cloud config',
   busyCheck: 'checking sync status',
-  busyScenarios: 'loading scenarios',
-  busySwitch: 'switching scenario',
+  busyBranches: 'loading branches',
+  busySwitch: 'switching branch',
   busyRepos: 'loading repositories',
   busyRepoCreate: 'creating repository',
   busyRepoSelect: 'switching repository',
   busyLogin: 'starting sign-in',
   busyLogout: 'signing out',
   busySave: 'saving settings',
-  busySnapshot: 'taking snapshot',
-  busyExport: 'exporting backup',
-  busyImport: 'importing backup',
   busyConnect: 'testing connection',
   busyMode: 'switching sync mode',
-  busyRestore: 'restoring snapshot',
   busyGenericAction: 'processing',
   busyWait: 'The previous operation ({label}) is still running — wait for it or reload the page',
   requestTimeout: 'Request timed out ({s}s); the host may be busy. Try again shortly',
@@ -393,7 +415,7 @@ const EN = {
   disconnect: 'Disconnect',
   stepLogin: 'Sign in',
   stepRepo: 'Repository',
-  stepScenario: 'Scenario',
+  stepBranch: 'Branch',
   loginGithub: 'Sign in with GitHub',
   loginGitee: 'Sign in with Gitee',
   openGitee: 'Open Gitee authorization page',
@@ -407,6 +429,30 @@ const EN = {
   secretMissing: 'The Gitee app Client Secret is missing (required to exchange and refresh tokens); enter it below.',
   giteeSecretHint: 'The Client Secret stays in the host credential vault — never in settings, backups or the repo.',
   giteeCallback: 'The Gitee app callback URL must match this exactly: {url}',
+  giteeAuthMode: 'Sign-in mode',
+  giteeModeConnect: 'Connect server SSO',
+  giteeModeDirect: 'Direct app loopback',
+  connectServer: 'App server',
+  connectProbing: 'Probing app server…',
+  connectReachable: 'App server connected',
+  connectUnreachable: 'App server unreachable',
+  connectReprobe: 'Retry probe',
+  giteeConnectToken: 'Auth token',
+  connectTokenEmpty: 'Enter token issued by admin',
+  connectTokenConfigured: 'saved (type to replace)',
+  saveConnectToken: 'Save token',
+  clearConnectToken: 'Clear',
+  connectTokenSaved: 'Auth token saved',
+  connectTokenCleared: 'Auth token cleared',
+  connectTokenMissing: 'The auth token is missing; enter it below.',
+  connectTokenApplyHint: 'Request an auth token by emailing {email}',
+  copyEmail: 'Copy email',
+  emailCopied: 'Email copied: {email}',
+  testConnect: 'Test connection',
+  connectTestOk: 'Connected (token: {name}); server Gitee app is ready',
+  connectTestNotReady: 'Connected (token: {name}), but the admin has not configured the Gitee Client ID / Secret on the server yet',
+  connectNotice: 'Note: Gitee does not support GitHub Device Flow, so sign-in goes through a redirect server. Auth credentials pass through the server transiently and are never stored. You can self-host your own server from {repo}.',
+  connectPendingHint: 'Opened the SSO sign-in page — authorize Gitee in your browser; sign-in completes here automatically without a loopback port or manual callback.',
   loopbackHint: 'Waiting for the Gitee callback on 127.0.0.1:53198; the browser must run on the same machine as dsh. Sign-in completes automatically after authorization.',
   loopbackHintRemote: 'dsh is waiting for the Gitee callback on its own machine (127.0.0.1:53198). The callback address points at the computer the browser runs on: this page was opened via {origin}, so the browser is most likely on another machine and the callback page will show "can\'t be reached" after authorizing — that is expected; finish sign-in manually as shown below.',
   manualCallbackHint: 'Browser cannot open the callback address? Go back to the page Gitee redirected to, copy the full address from the address bar (or just the code), paste it here and click "Finish sign-in".',
@@ -415,6 +461,8 @@ const EN = {
   busyCompleteLogin: 'finishing sign-in',
   manualCallbackNeedsRestart: 'The host does not support finishing sign-in manually yet (dsh still runs the plugin code loaded before the upgrade): restart dsh and try again.',
   appCredentials: 'App credentials',
+  showAppCredentials: 'Expand app credentials',
+  hideAppCredentials: 'Collapse app credentials',
   clientIdHint: 'The Client ID is not a secret (Device Flow needs no secret); only fill it in to use your own app.',
   loggingIn: 'Waiting for you to authorize in the browser…',
   deviceIntro: 'Enter this one-time code on the GitHub page that opened (valid for {min} min):',
@@ -436,7 +484,6 @@ const EN = {
   repo: 'Repository',
   repoHint: 'Defaults to {name}. Type to filter your repositories; a name your account does not have can be created directly (owner/repo, or just a name to create under your own account).',
   repoFilterPlaceholder: 'Type to filter repos, or enter a new repo name',
-  repoCountFiltered: '{n} / {total} repos',
   repoMoreItems: '{n} more not shown — keep typing to filter',
   useRepo: 'Use this repo',
   repoInUse: 'Sync repo: {name}',
@@ -453,42 +500,40 @@ const EN = {
   publicBadge: 'public',
   privateBadge: 'private',
   repoLoadFailed: 'Failed to load repositories: {err}',
-  repoCount: '{n} repos',
-  scenario: 'Scenario',
-  scenarioDesc: 'Each scenario maps to a repo branch (main or release/<name>) and keeps one config; the default scenario is main.',
-  scenarioCurrent: 'Current scenario: {name}',
-  scenarioInheritHint: 'A new scenario inherits the current scenario by default: its branch starts from the selected scenario and local config is left untouched.',
-  newScenarioBtn: '＋ New scenario',
-  scenarioName: 'Scenario name (letters, digits, - _ .)',
-  inheritFrom: 'Inherit from',
-  createScenario: 'Create',
-  cancelCreate: 'Cancel',
-  switchTo: 'Switch',
+  branchDesc: 'Each branch keeps one config (in config/); the default branch is main.',
+  branchFilterPlaceholder: 'Type to filter branches, or enter a new branch name',
+  branchCurrent: 'Current branch: {name}',
+  useBranch: 'Use this branch',
+  branchNewOther: 'New other branch…',
+  branchMissingHint: 'This repo has no branch "{name}" yet; create it directly.',
+  branchInheritHint: 'A new branch starts from the current branch by default and local config is left untouched.',
+  inheritFrom: 'Based on',
+  createBranchBtn: 'Create & use',
   currentBadge: 'current',
   noRemote: 'not pushed yet',
-  scenarioCreated: 'Created scenario "{s}" (branch {b}){pushed}',
+  branchCreated: 'Created branch "{b}"{pushed}',
   branchPushed: ', pushed to remote',
   branchPending: ', remote branch is created on first push',
-  scenarioListFailed: 'Failed to load scenarios: {err}',
+  branchListFailed: 'Failed to load branches: {err}',
   unsyncedTitle: 'Local config not synced',
-  unsyncedNever: 'The local config has never been synced to scenario "{name}". Sync (push) or discard it before switching.',
-  unsyncedChanges: 'The local config has {n} unsynced change(s) against scenario "{name}" (new {a} · modified {c} · remote-only {r}). Sync (push) or discard them before switching.',
+  unsyncedNever: 'The local config has never been synced to branch "{name}". Sync (push) or discard it before switching.',
+  unsyncedChanges: 'The local config has {n} unsynced change(s) against branch "{name}" (new {a} · modified {c} · remote-only {r}). Sync (push) or discard them before switching.',
   gateSync: 'Sync now, then continue',
-  gateSyncHint: 'Pushes the local config to the current scenario "{name}", then continues.',
+  gateSyncHint: 'Pushes the local config to the current branch "{name}", then continues.',
   gateDiscard: 'Discard local changes, continue',
-  gateDiscardHint: 'Unsynced local changes are not uploaded; if the target scenario has a config it overwrites local files (a safety snapshot is taken first and can be restored any time).',
+  gateDiscardHint: 'Unsynced local changes are not uploaded; if the target branch has a config it overwrites local files (a safety snapshot is taken first and can be restored any time).',
   gateCancel: 'Cancel',
   gateDiscardConfirm: 'Discard unsynced local changes and continue? A safety snapshot is taken first and can be restored any time.',
-  switchPreview: 'Switch to scenario "{s}"',
-  restorePreview: 'Restore from scenario "{name}"',
-  targetNoBackup: 'The target scenario has no config yet: local config stays as is, and later pushes go to that scenario.',
-  applyFromScenario: 'Local files will be overwritten with the cloud config of scenario "{s}" (a safety snapshot is taken first; profile composition files apply live, other files need a restart).',
+  switchPreview: 'Switch to branch "{b}"',
+  restorePreview: 'Restore from branch "{name}"',
+  targetNoBackup: 'The target branch has no config yet: local config stays as is, and later pushes go to that branch.',
+  applyFromBranch: 'Local files will be overwritten with the cloud config of branch "{b}" (a safety snapshot is taken first; profile composition files apply live, other files need a restart).',
   confirmSwitch: 'Confirm switch',
   confirmPull: 'Confirm restore',
-  switched: 'Switched to scenario "{s}"{applied}',
+  switched: 'Switched to branch "{b}"{applied}',
   switchedApplied: ', restored {n} files (safety snapshot: {snap}){outcome}',
   switchedKept: ', local config kept',
-  pulled: 'Restored {n} files from scenario "{name}" (safety snapshot: {snap}). {outcome}',
+  pulled: 'Restored {n} files from branch "{name}" (safety snapshot: {snap}). {outcome}',
   restartRequired: 'Restart to take effect',
   hmrLive: 'profile composition applied live via HMR, no restart needed',
   hmrLivePartialFiles: 'profile composition applied live via HMR; other files need a restart',
@@ -496,16 +541,50 @@ const EN = {
   hmrRestartReason: 'Restart dsh to take effect ({reason})',
   hmrUnavailable: 'Restart to take effect (HMR is not enabled)',
   hmrFailed: 'live apply failed: {err}; restart dsh to take effect',
-  pullNoBackup: 'Scenario "{name}" has no cloud config yet — push once first.',
-  scope: 'Backup scope',
-  includeCred: 'Include credential store (.credentials.yaml)',
-  includeCredWarn: 'When on, backups and the cloud copy contain provider tokens. The repo must be private; enable with care (public repos are then refused).',
-  extraIncludes: 'Extra includes (globs, one per line)',
-  extraExcludes: 'Extra excludes (globs, one per line)',
-  saveScope: 'Save scope',
-  viewFiles: 'Show current backup file list',
-  hideFiles: 'Hide list',
-  skippedFiles: 'Skipped',
+  pullNoBackup: 'Branch "{name}" has no cloud config yet — push once first.',
+  // Smart merge (third header button: opens a workspace-less Creator session that merges local and cloud)
+  mergeNow: 'Smart merge',
+  mergeTitle: 'When both sides changed, open a session and let the assistant merge the two configs — neither side is overwritten. It commits, then asks you before syncing.',
+  mergeConfirm: 'Smart merge will create a new session for branch "{name}", where the assistant merges local and cloud configs and syncs only after your approval. Continue?',
+  mergeSynced: 'Local and cloud already match — nothing to merge',
+  mergeNever: 'The cloud has no config yet — push once first',
+  mergeUnsupported: 'Smart merge is unavailable: {reason}',
+  mergeNeedsRestart: 'The host is still running the plugin code from before this upgrade and does not support smart merge: restart dsh and try again.',
+  mergeSessionTitle: 'Merge config · {name} · {time}',
+  mergeStarted: 'Merge session created — opening it now. Finish the merge in that session.',
+  mergeOpenFailed: 'The merge session ({id}) was created but could not be opened automatically: find it under "Ungrouped" in the session list.',
+  // Synced version (the cloud version local config was last synced to = a git tag)
+  syncVersion: 'Synced version',
+  syncVersionHint: 'The cloud version this local config was last synced to. It is a git tag in the cloud repo: git tag -l "dsh-mm-config/*" lists every version and git diff <tagA> <tagB> compares two; smart merge uses it as the three-way base.',
+  versionTime: 'Version time',
+  versionTimeHint: 'Creation time of the version currently in use',
+  latestVersionTime: 'Latest version time',
+  latestVersionTimeHint: 'Creation time of the latest version on the remote branch',
+  refreshTime: 'Last refreshed',
+  refreshTimeHint: 'When sync status was last queried from the remote',
+  noSyncVersion: 'This local config has never been synced',
+  versionTag: 'version {tag}',
+  syncTagFailed: 'version tag failed ({err})',
+  // Use on another device (module config export / import)
+  transferTitle: 'Use on another device',
+  transferDesc: 'Export this plugin\'s sync settings only (versioned and encrypted; excludes synced files and login tokens). Import on another device, sign in, and sync.',
+  transferPassphrasePlaceholder: 'Encryption key (empty = default dsh-mm-config)',
+  transferExport: 'Export',
+  transferExportCopied: 'Config text generated and copied to clipboard',
+  transferExportReady: 'Config text generated — copy it or save as .txt',
+  transferCopy: 'Copy',
+  transferCopied: 'Copied to clipboard',
+  transferSaveTxt: 'Save as .txt',
+  transferSavedTxt: 'Saved as {file}',
+  transferClose: 'Hide',
+  transferImportToggle: 'Import config',
+  transferImportPlaceholder: 'Paste the exported config text (DSHMMC1:…), or click "Load from file" below',
+  transferLoadTxt: 'Load from file',
+  transferImportApply: 'Apply imported config',
+  transferImported: 'Imported v{v} module config — sign in above to start syncing',
+  transferReadFileFailed: 'Failed to read file: {err}',
+  busyConfigExport: 'exporting config',
+  busyConfigImport: 'importing config',
   refresh: 'Refresh',
   retry: 'Retry',
   error: 'Something went wrong',
@@ -514,12 +593,14 @@ const EN = {
 
 /** busy id → 文案键（标题行下方的转圈提示）。 */
 const BUSY_LABEL = {
-  push: 'busyPush', pull: 'busyPull', preview: 'busyPreview', 'sync-check': 'busyCheck', 'scenario-list': 'busyScenarios',
-  'scenario-switch': 'busySwitch', 'scenario-create': 'busySwitch', 'scenario': 'busyGeneric', repos: 'busyRepos', 'repo-create': 'busyRepoCreate',
-  'repo-select': 'busyRepoSelect', 'oauth-begin': 'busyLogin', logout: 'busyLogout', 'save-app': 'busySave', 'git-binary': 'busySave', 'save-scope': 'busySave',
-  'clear-token': 'busySave', 'clear-app': 'busySave', snapshot: 'busySnapshot', export: 'busyExport', 'import-preview': 'busyImport', 'import-apply': 'busyImport',
-  'restore-preview': 'busyPreview', restore: 'busyRestore', connect: 'busyConnect', 'mode-off': 'busyMode', 'mode-github': 'busyMode', 'mode-url': 'busyMode', disconnect: 'busyMode',
+  push: 'busyPush', pull: 'busyPull', merge: 'busyMerge', preview: 'busyPreview', 'sync-check': 'busyCheck', 'branch-list': 'busyBranches',
+  'branch-switch': 'busySwitch', 'branch-create': 'busySwitch', 'branch': 'busyGeneric', repos: 'busyRepos', 'repo-create': 'busyRepoCreate',
+  'repo-select': 'busyRepoSelect', 'oauth-begin': 'busyLogin', logout: 'busyLogout', 'save-app': 'busySave', 'git-binary': 'busySave',
+  'clear-token': 'busySave', 'clear-app': 'busySave', connect: 'busyConnect', 'mode-off': 'busyMode', 'mode-github': 'busyMode', 'mode-gitee': 'busyMode', 'mode-url': 'busyMode', disconnect: 'busyMode',
   'save-refresh': 'busySave', 'save-secret': 'busySave', 'oauth-complete': 'busyCompleteLogin',
+  'save-connect-token': 'busySave', 'clear-connect-token': 'busySave',
+  'test-connect': 'busyConnect', 'gitee-auth-mode': 'busyMode',
+  'config-export': 'busyConfigExport', 'config-import': 'busyConfigImport',
 }
 
 // ── API ────────────────────────────────────────────────────────────────────
@@ -528,7 +609,7 @@ const API = '/dsh-mm-config/api'
 /** 客户端请求超时：宿主卡住时必须报错并释放 busy，而不是让后续点击永远被忽略。 */
 const REQUEST_TIMEOUT_MS = 120000
 
-/** 同步 / 场景类操作：服务端遇网络故障会换地址重试一次，等久一点而不是让客户端先放弃。 */
+/** 同步 / 分支类操作：服务端可能正卡在 git 直连传输上（有 45 秒上限），等久一点而不是让客户端先放弃。 */
 const SYNC_TIMEOUT_MS = 240000
 
 async function apiFetch(path, options = {}) {
@@ -569,21 +650,53 @@ async function apiJson(res) {
 /** GitHub 令牌已失效且无法续期：宿主已作废记录，刷新状态后界面会直接给出「登录 GitHub」。 */
 function isAuthError(e) { return !!(e && /_UNAUTHORIZED$/.test(String(e.code || ''))) }
 
+/**
+ * 把界面切到某个会话（智能合并创建的会话）。运行时由 apply() 接上宿主的 uiWorkspace 服务——与内置「计划任务」
+ * 跳转会话是同一做法；离线渲染测试里换成桩。会话刚创建、客户端列表可能还没收到它的加入通知：报 unknown session
+ * 时先刷新列表再试一次。跳转失败不影响会话本身（它已在侧栏「未分组」里），返回是否跳转成功。
+ */
+let openSessionImpl = async () => false
+async function openMergeSession(sessionId) {
+  try { return await openSessionImpl(sessionId) } catch { return false }
+}
+
+/** 同步结果 → 提示条上的版本后缀：「· 版本 <标签>」；标签没打上时如实说明（同步本身已成功）。 */
+function versionSuffix(t, r) {
+  if (!r) return ''
+  if (r.tag) return ' · ' + t('versionTag', { tag: r.tag })
+  return r.tagError ? ' · ' + t('syncTagFailed', { err: r.tagError }) : ''
+}
+
+/** 智能合并会话的标题：「合并配置 · 分支 · 月-日 时:分」（会话列表里默认显示的是 cwd 目录名，不好认）。 */
+function mergeSessionTitle(t, name, now = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  return t('mergeSessionTitle', { name, time: `${p(now.getMonth() + 1)}-${p(now.getDate())} ${p(now.getHours())}:${p(now.getMinutes())}` })
+}
+
+/** 跨组件共享的远端更新提醒状态（SettingsPage / SyncCard / shell.overlay 浮层同步）。 */
+const updateNoticeBus = {
+  notice: null,
+  enabled: false,
+  listeners: new Set(),
+  emit() { for (const fn of this.listeners) fn({ notice: this.notice, enabled: this.enabled }) },
+  setNotice(notice) { this.notice = notice || null; this.emit() },
+  setEnabled(enabled) {
+    this.enabled = enabled === true
+    if (!this.enabled) this.notice = null
+    this.emit()
+  },
+  sync(enabled, notice) {
+    this.enabled = enabled === true
+    this.notice = this.enabled ? (notice || null) : null
+    this.emit()
+  },
+  subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn) },
+}
+
 const api = {
   get: (path, timeoutMs) => apiFetch(path, { timeoutMs }).then(apiJson),
   post: (path, body, timeoutMs) => apiFetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}), timeoutMs }).then(apiJson),
   put: (path, body) => apiFetch(path, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body || {}) }).then(apiJson),
-  upload: (path, buf) => apiFetch(path, { method: 'POST', headers: { 'content-type': 'application/zip' }, body: buf }).then(apiJson),
-}
-
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  a.download = filename
-  document.body.appendChild(a)
-  a.click()
-  setTimeout(() => { URL.revokeObjectURL(url); a.remove() }, 1000)
 }
 
 async function copyText(text) {
@@ -599,6 +712,18 @@ async function copyText(text) {
     ta.remove()
     return ok
   } catch { return false }
+}
+
+function downloadText(filename, content) {
+  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  setTimeout(() => { try { URL.revokeObjectURL(url) } catch { /* ignore */ } }, 1000)
 }
 
 // ── 样式 ───────────────────────────────────────────────────────────────────
@@ -620,19 +745,20 @@ const STYLE_TEXT = `
  .dmmc-btn:active:not(:disabled) { transform: translateY(1px); }
  .dmmc-btn-primary { background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary)); border-color: transparent; color: var(--dsw-alias-bg-base); }
  .dmmc-btn-primary:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-brand-primary)); border-color: transparent; }
- .dmmc-btn:focus-visible, .dmmc-input:focus-visible, .dmmc-select:focus-visible, .dmmc-textarea:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); outline-offset: 1px; }
+ .dmmc-btn:focus-visible, .dmmc-input:focus-visible, .dmmc-select:focus-visible { outline: 2px solid var(--dsw-focus-ring-color, var(--dsw-alias-brand-primary)); outline-offset: 1px; }
  .dmmc-card a { color: var(--dsw-alias-brand-primary); }
  .dmmc-btn-danger:hover:not(:disabled) { border-color: var(--dsw-alias-state-error-primary); color: var(--dsw-alias-state-error-primary); }
- .dmmc-input, .dmmc-select, .dmmc-textarea { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 4px 8px; font-size: 12px; line-height: 20px; min-width: 0; }
+ .dmmc-input, .dmmc-select { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 4px 8px; font-size: 12px; line-height: 20px; min-width: 0; }
  .dmmc-input { flex: 1; }
- .dmmc-input:focus, .dmmc-select:focus, .dmmc-textarea:focus { outline: none; border-color: var(--dsw-alias-brand-primary); }
+ .dmmc-input:focus, .dmmc-select:focus { outline: none; border-color: var(--dsw-alias-brand-primary); }
  .dmmc-input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary); }
+ .dmmc-textarea { width: 100%; box-sizing: border-box; resize: vertical; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 8px; font-size: 12px; line-height: 1.5; }
+ .dmmc-textarea:focus { outline: none; border-color: var(--dsw-alias-brand-primary); }
  .dmmc-inputwrap { position: relative; display: inline-flex; align-items: center; flex: none; }
  .dmmc-inputwrap .dmmc-input { padding-right: 28px; }
  .dmmc-input-reset { position: absolute; right: 5px; display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; padding: 0; border: none; border-radius: 50%; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; }
  .dmmc-input-reset:hover:not(:disabled) { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }
  .dmmc-input-reset:disabled { opacity: 0.3; cursor: default; }
- .dmmc-textarea { width: 100%; min-height: 64px; resize: vertical; font-family: inherit; box-sizing: border-box; }
  .dmmc-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; word-break: break-all; }
  .dmmc-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 22px; letter-spacing: 3px; font-weight: 600; padding: 2px 10px; border: 1px dashed var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); user-select: all; }
  .dmmc-badge { display: inline-flex; align-items: center; gap: 4px; border-radius: 999px; padding: 0 8px; font-size: 11px; line-height: 18px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); white-space: nowrap; }
@@ -649,7 +775,11 @@ const STYLE_TEXT = `
  .dmmc-li:nth-child(odd) { background: var(--dsw-alias-bg-layer-2); }
  .dmmc-li-current { box-shadow: inset 3px 0 0 var(--dsw-alias-brand-primary); }
  .dmmc-li-btn { border-top: 1px dashed var(--dsw-alias-border-l1); background: transparent !important; }
- .dmmc-combo { position: relative; flex: 1; min-width: 220px; }
+ .dmmc-combo { position: relative; flex: 1; min-width: 180px; }
+ .dmmc-combo > .dmmc-input { width: 100%; box-sizing: border-box; }
+ .dmmc-combo-row { flex-wrap: nowrap; }
+ .dmmc-combo-row > .dmmc-badge, .dmmc-combo-row > .dmmc-btn { flex: none; }
+ .dmmc-repo-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
  .dmmc-combo-list { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 20; max-height: 280px; overflow: auto; background: var(--dsw-alias-bg-layer-1); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18); }
  .dmmc-combo-list .dmmc-li { cursor: pointer; }
  .dmmc-combo-list .dmmc-li:hover { background: var(--dsw-alias-bg-layer-2); }
@@ -661,7 +791,9 @@ const STYLE_TEXT = `
  .dmmc-seg .dmmc-btn-active:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-brand-primary)); }
  .dmmc-check { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.6; }
  .dmmc-check input { margin-top: 2px; }
- .dmmc-kv { display: grid; grid-template-columns: 72px 1fr; gap: 8px 12px; font-size: 12px; margin: 0; align-items: center; }
+ .dmmc-check-inline { align-items: center; gap: 6px; margin-left: 6px; white-space: nowrap; }
+ .dmmc-check-inline input { margin: 0; }
+ .dmmc-kv { display: grid; grid-template-columns: minmax(72px, max-content) 1fr; gap: 8px 12px; font-size: 12px; margin: 0; align-items: center; }
  .dmmc-kv dt { color: var(--dsw-alias-label-secondary); margin: 0; }
  .dmmc-kv dd { margin: 0; word-break: break-all; }
  .dmmc-steps { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
@@ -679,6 +811,8 @@ const STYLE_TEXT = `
  @keyframes dmmc-spin { to { transform: rotate(360deg) } }
  .dmmc-chevron { display: inline-block; transition: transform .15s; }
  .dmmc-chevron-open { transform: rotate(90deg); }
+ .dmmc-chevron-ud { display: inline-flex; align-items: center; transition: transform .15s; }
+ .dmmc-chevron-up { transform: rotate(180deg); }
 `
 
 // ── 小控件 ─────────────────────────────────────────────────────────────────
@@ -709,16 +843,17 @@ function Spinner({ large }) {
   return h('span', { className: 'dmmc-spin' + (large ? ' dmmc-spin-lg' : ''), 'aria-hidden': true })
 }
 
-function fmtBytes(n) {
-  if (n == null) return '-'
-  if (n < 1024) return n + ' B'
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
-  return (n / 1024 / 1024).toFixed(2) + ' MB'
-}
-
 function fmtTime(iso, never) {
   if (!iso) return never
   try { return new Date(iso).toLocaleString() } catch { return iso }
+}
+
+/** 从同步标签（…/vYYYYMMDD-HHMMSS）解析版本的 UTC 时间，作为旧版 state.lastSync 缺少 versionAt 时的兜底。 */
+function parseTagTime(tag) {
+  const m = String(tag || '').match(/\/v(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:-\d+)?$/)
+  if (!m) return null
+  const ms = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6])
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null
 }
 
 /** 回写结果里的 hmr 字段 → 生效方式说明。 */
@@ -740,8 +875,6 @@ function refreshTitle(t, meta) {
   return meta.refreshError ? t('lastRefreshFailed', { time, err: meta.refreshError }) : t('lastRefresh', { time })
 }
 
-const branchOf = (name) => (!name || name === 'main' ? 'main' : 'release/' + name)
-
 /** GitHub 设备码输入页（地址固定；必须在用户点击的同步调用栈里 window.open，否则会被浏览器拦截）。 */
 const GITHUB_DEVICE_URL = 'https://github.com/login/device'
 
@@ -759,17 +892,19 @@ function Segmented({ value, options, onChange, disabled, busy }) {
 
 // ── 主页面 ─────────────────────────────────────────────────────────────────
 
-function SettingsPage({ t }) {
+function SettingsPage({ t, close }) {
   const [status, setStatus] = useState(null)
   const [statusError, setStatusError] = useState(null)
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState(null) // {kind:'ok'|'err', text}
+  const [liveSync, setLiveSync] = useState(null)
 
   const refresh = async () => {
     try {
       const s = await api.get('/status')
       setStatus(s)
       setStatusError(null)
+      updateNoticeBus.sync(!!(s && s.settings && s.settings.notifyRemoteUpdate), s && s.updateNotice)
     } catch (e) { setStatusError(String(e && e.message || e)) }
   }
   useEffect(() => { void refresh() }, [])
@@ -804,22 +939,151 @@ function SettingsPage({ t }) {
       h('div', { className: 'dmmc-row' }, h('span', { style: { flex: 1 } }, notice.text), h(Btn, { onClick: () => setNotice(null) }, t('dismiss')))),
     busy && h('div', { className: 'dmmc-busy', role: 'status' }, h(Spinner, { large: true }), `${t('busyPrefix')}${busyText}…`),
 
-    h(Overview, { t, status, refresh, busy, run, setNotice }),
-    h(SyncCard, { t, status, eff, busy, run, setNotice, refresh }),
-    h(BackupCard, { t, busy, run, setNotice }),
-    h(ImportCard, { t, busy, run, setNotice }),
-    h(ScopeCard, { t, eff, busy, run, setNotice }))
+    h(Overview, { t, status, sync: liveSync, refresh, busy, run, setNotice }),
+    h(SyncCard, { t, status, eff, busy, run, setNotice, refresh, onSyncChange: setLiveSync, close }),
+    h(DeviceTransferCard, { t, status, eff, busy, run, setNotice }))
 }
 
-function Overview({ t, status, refresh, run, setNotice }) {
+/**
+ * 在另一个设备应用：导出 / 导入本模块的同步配置（不含实际同步文件内容与任何登录令牌）。
+ * 导出为带版本号、Base64 转换并加密的字符串（默认密钥 dsh-mm-config），点击导出时自动复制到剪切板，
+ * 并提供再次「复制」和「保存为 txt」按钮；在新设备可直接粘贴或读取 txt 文件按版本号迁移导入。
+ */
+function DeviceTransferCard({ t, busy, run, setNotice }) {
+  // hooks: 0 passphrase, 1 exported, 2 importOpen, 3 importText, 4 fileRef
+  const [passphrase, setPassphrase] = useState('')
+  const [exported, setExported] = useState(null) // null | { text, fileName, schemaVersion }
+  const [importOpen, setImportOpen] = useState(false)
+  const [importText, setImportText] = useState('')
+  const fileRef = useRef(null)
+
+  const onExport = async () => {
+    const key = passphrase.trim()
+    const r = await run('config-export', () => api.post('/config/export', key ? { passphrase: key } : {}))
+    if (!r || !r.text) return
+    setExported({ text: r.text, fileName: r.fileName || 'dsh-mm-config.txt', schemaVersion: r.schemaVersion || 1 })
+    const ok = await copyText(r.text)
+    setNotice({ kind: 'ok', text: ok ? t('transferExportCopied') : t('transferExportReady') })
+  }
+
+  const onCopy = async () => {
+    if (!exported || !exported.text) return
+    if (await copyText(exported.text)) setNotice({ kind: 'ok', text: t('transferCopied') })
+  }
+
+  const onSaveTxt = () => {
+    if (!exported || !exported.text) return
+    const file = exported.fileName || 'dsh-mm-config.txt'
+    downloadText(file, exported.text + '\n')
+    setNotice({ kind: 'ok', text: t('transferSavedTxt', { file }) })
+  }
+
+  const onFileChange = async (e) => {
+    const file = e && e.target && e.target.files && e.target.files[0]
+    if (!file) return
+    try {
+      const content = await file.text()
+      setImportText(String(content || '').trim())
+    } catch (err) {
+      setNotice({ kind: 'err', text: t('transferReadFileFailed', { err: String(err && err.message || err) }) })
+    } finally {
+      if (e && e.target) e.target.value = ''
+    }
+  }
+
+  const onImport = async () => {
+    const text = importText.trim()
+    if (!text) return
+    const key = passphrase.trim()
+    const r = await run('config-import', () => api.post('/config/import', { text, ...(key ? { passphrase: key } : {}) }))
+    if (r && r.ok) {
+      setImportText('')
+      setImportOpen(false)
+      setNotice({ kind: 'ok', text: t('transferImported', { v: r.schemaVersion || 1 }) })
+    }
+  }
+
+  return h(Card, { title: t('transferTitle') },
+    h('p', { className: 'dmmc-desc' }, t('transferDesc')),
+    h('div', { className: 'dmmc-row' },
+      h('input', {
+        className: 'dmmc-input', type: 'password', value: passphrase,
+        placeholder: t('transferPassphrasePlaceholder'), autoComplete: 'off',
+        onChange: (e) => setPassphrase(e.target.value),
+      }),
+      h(Btn, { primary: true, busy: busy === 'config-export', disabled: !!busy, onClick: onExport }, t('transferExport')),
+      h(Btn, {
+        disabled: !!busy, 'aria-expanded': importOpen,
+        onClick: () => setImportOpen(!importOpen),
+      }, t('transferImportToggle'), h('span', { className: 'dmmc-chevron-ud' + (importOpen ? ' dmmc-chevron-up' : '') }, CHEVRON_DOWN_ICON))),
+    exported && h('div', { className: 'dmmc-sub' },
+      h('textarea', { className: 'dmmc-textarea dmmc-mono', readOnly: true, rows: 4, value: exported.text }),
+      h('div', { className: 'dmmc-row' },
+        h(Badge, null, `v${exported.schemaVersion}`),
+        h('div', { className: 'dmmc-spacer' }),
+        h(Btn, { primary: true, onClick: onCopy }, t('transferCopy')),
+        h(Btn, { onClick: onSaveTxt }, t('transferSaveTxt')),
+        h(Btn, { onClick: () => setExported(null) }, t('transferClose')))),
+    importOpen && h('div', { className: 'dmmc-sub' },
+      h('textarea', {
+        className: 'dmmc-textarea dmmc-mono', rows: 4, value: importText,
+        placeholder: t('transferImportPlaceholder'), spellCheck: false,
+        onChange: (e) => setImportText(e.target.value),
+      }),
+      h('input', { ref: fileRef, type: 'file', accept: '.txt,text/plain', style: { display: 'none' }, onChange: onFileChange }),
+      h('div', { className: 'dmmc-row' },
+        h(Btn, { disabled: !!busy, onClick: () => { if (fileRef.current) fileRef.current.click() } }, t('transferLoadTxt')),
+        h('div', { className: 'dmmc-spacer' }),
+        h(Btn, { primary: true, busy: busy === 'config-import', disabled: !!busy || !importText.trim(), onClick: onImport }, t('transferImportApply')))))
+}
+
+function Overview({ t, status, sync, refresh, run, setNotice, busy }) {
   const last = status && status.lastResult
   const [gitBinary, setGitBinary] = useState('')
   const gitMissing = status && status.gitAvailable === false
-  const icon = { push: '⬆', pull: '⬇', switch: '⇄', create: '＋' }
+  const icon = { push: '⬆', pull: '⬇', switch: '⇄', create: '＋', merge: '⇉' }
   let line = t('never')
   if (last) {
-    const where = last.scenario ? ` (${last.scenario})` : ''
-    line = `${icon[last.kind] || '•'} ${last.ok ? '✓' : '✗'} ${fmtTime(last.at, t('never'))}${where}${last.error ? ' — ' + last.error : ''}`
+    const loc = last.branch || last.scenario
+    const where = loc ? ` (${loc})` : ''
+    const phase = last.kind === 'merge' && last.phase ? ` (${last.phase === 'begin' ? '开始' : last.phase === 'apply' ? '提交' : '同步'})` : ''
+    line = `${icon[last.kind] || '•'} ${last.ok ? '✓' : '✗'} ${fmtTime(last.at, t('never'))}${where}${phase}${last.error ? ' — ' + last.error : ''}`
+  }
+  // 同步版本：本机这份配置上次同步到的云端版本（一个 git 标签，git tag -l 能直接查到）。记录属于某个仓库的某个分支，
+  // 换过之后就不再适用——只有对得上当前同步目标才显示。版本时间（本机当前版本）、最新版本时间（远端最新提交）、刷新时间（远端查询时间）分别列出。
+  const eff = (status && status.settings) || {}
+  const ls = status && status.lastSync
+  const syncedVersion = eff.repoUrl && ls && ls.repo === eff.repoUrl && ls.branch === status.branch ? ls : null
+  const activeSync = sync && (!sync.branch || !status || sync.branch === status.branch) ? sync : null
+  let versionCell = '…'
+  let versionTimeCell = '…'
+  let latestVersionTimeCell = '…'
+  let refreshTimeCell = '…'
+  if (status) {
+    if (!eff.mode || !eff.repoUrl) {
+      versionCell = '—'
+      versionTimeCell = '—'
+      latestVersionTimeCell = '—'
+      refreshTimeCell = '—'
+    } else {
+      if (!syncedVersion) {
+        versionCell = t('noSyncVersion')
+        versionTimeCell = '—'
+      } else {
+        versionCell = syncedVersion.tagError
+          ? `${String(syncedVersion.commit || '').slice(0, 7)} · ${t('syncTagFailed', { err: syncedVersion.tagError })}`
+          : h('span', { key: 'tag', className: 'dmmc-mono', title: syncedVersion.commit || '' }, syncedVersion.tag || String(syncedVersion.commit || '').slice(0, 7))
+        const verIso = syncedVersion.versionAt || parseTagTime(syncedVersion.tag)
+        versionTimeCell = verIso ? fmtTime(verIso, '—') : '—'
+      }
+      const cachedRefreshAt = status.lastRefreshedAt || (status.cache && status.cache.entries && status.cache.entries.sync && status.cache.entries.sync.ok ? status.cache.entries.sync.at : null)
+      const refreshAt = (activeSync && !activeSync.error && (activeSync.refreshedAt || activeSync.cachedAt)) || cachedRefreshAt || null
+      refreshTimeCell = activeSync && activeSync.loading && !refreshAt ? '…' : (refreshAt ? fmtTime(refreshAt, t('never')) : t('never'))
+      const latestIso = (activeSync && !activeSync.error && activeSync.remoteHeadAt) || status.remoteLatestAt || null
+      if (activeSync && activeSync.loading && !latestIso) latestVersionTimeCell = '…'
+      else if (activeSync && !activeSync.error && activeSync.neverPushed) latestVersionTimeCell = '—'
+      else latestVersionTimeCell = latestIso ? fmtTime(latestIso, '—') : '—'
+    }
   }
   const gitRow = gitMissing && h('div', { className: 'dmmc-row' },
     h('label', null, t('gitPath')),
@@ -835,6 +1099,10 @@ function Overview({ t, status, refresh, run, setNotice }) {
     h('dl', { className: 'dmmc-kv' },
       h('dt', null, t('instance')), h('dd', { className: 'dmmc-mono' }, status ? status.instanceId : '…'),
       h('dt', null, 'git'), h('dd', null, status ? (status.gitAvailable ? h(Badge, { tone: 'ok' }, t('gitOk')) : h(Badge, { tone: 'err' }, t('gitMissing'))) : '…'),
+      h('dt', null, t('syncVersion')), h('dd', { title: syncedVersion && syncedVersion.tag ? t('syncVersionHint') : undefined }, versionCell),
+      h('dt', null, t('versionTime')), h('dd', { title: t('versionTimeHint') }, versionTimeCell),
+      h('dt', null, t('latestVersionTime')), h('dd', { title: t('latestVersionTimeHint') }, latestVersionTimeCell),
+      h('dt', null, t('refreshTime')), h('dd', { title: t('refreshTimeHint') }, refreshTimeCell),
       h('dt', null, t('lastResult')), h('dd', null, line)),
     gitRow,
     h('div', { className: 'dmmc-row' }, h('div', { className: 'dmmc-spacer' }), h(Btn, { onClick: refresh }, t('refresh'))))
@@ -847,15 +1115,15 @@ function SyncBadge({ t, sync, ready }) {
   if (!ready) return h(Badge, { title: t('configureFirst') }, h('span', { className: 'dmmc-dot' }), t('stUnconfigured'))
   if (!sync || sync.loading) return h(Badge, null, h(Spinner), t('stLoading'))
   if (sync.error) return h(Badge, { tone: 'err', title: sync.error }, t('stCheckFailed'))
-  const name = sync.scenario || sync.branch || 'main'
+  const name = sync.branch || sync.scenario || 'main'
   if (sync.neverPushed) return h(Badge, { tone: 'warn', title: sync.reason || '' }, h('span', { className: 'dmmc-dot' }), t('stNever'), ' · ', name)
   if (sync.synced) return h(Badge, { tone: 'ok' }, h('span', { className: 'dmmc-dot' }), t('stSynced', { name }))
-  const n = sync.added.length + sync.changed.length + sync.removed.length
-  const detail = t('stDiffDetail', { a: sync.added.length, c: sync.changed.length, r: sync.removed.length })
+  const n = (sync.added || []).length + (sync.changed || []).length + (sync.removed || []).length
+  const detail = t('stDiffDetail', { a: (sync.added || []).length, c: (sync.changed || []).length, r: (sync.removed || []).length })
   return h(Badge, { tone: 'warn', title: detail }, h('span', { className: 'dmmc-dot' }), t('stDiff', { n }), ' · ', name)
 }
 
-function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
+function SyncCard({ t, status, eff, busy, run, setNotice, refresh, onSyncChange, close }) {
   const mode = eff.mode || ''
   const gh = providerStatus(status, providerOf(mode))
   const configured = mode === 'url' ? !!eff.repoUrl : !!eff.repoFullName
@@ -868,14 +1136,18 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
   // 未就绪（未选仓库 / 未登录）时自动展开配置区，引导完成登录；配置完成后不自动收起（用户自己收）
   useEffect(() => { if (mode && !ready) setOpen(true) }, [mode, ready])
 
-  // 同步状态：就绪时自动检查；seq / 仓库 / 场景变化时重新检查（推送、恢复、切换后由 bump() 触发）
+  // 同步状态：就绪时自动检查；seq / 仓库 / 分支变化时重新检查（推送、恢复、切换后由 bump() 触发）
   useEffect(() => {
     if (!ready) { setSync(null); return }
     let alive = true
     // 已有结果时（缓存 / 手动刷新）不闪转圈：保留徽标上的状态，只在 ⟳ 上转
     setSync((cur) => (cur && !cur.error && !cur.loading ? { ...cur, refreshing: true } : { loading: true }))
     api.post('/sync/check' + (seq.force ? '?refresh=1' : ''), undefined, SYNC_TIMEOUT_MS)
-      .then((r) => { if (alive) setSync(r) })
+      .then((r) => {
+        if (!alive) return
+        setSync(r)
+        if (r && 'updateNotice' in r) updateNoticeBus.setNotice(r.updateNotice)
+      })
       .catch((e) => {
         if (alive) setSync({ error: String(e && e.message || e) })
         // 自动检查失败要让用户看见原因（远端不可达 / 令牌失效 / 超时），而不是只藏在徽标悬停里
@@ -884,7 +1156,8 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
         if (isAuthError(e)) void refresh()
       })
     return () => { alive = false }
-  }, [ready, seq, eff.repoFullName, eff.scenario, eff.branch, eff.repoUrl])
+  }, [ready, seq, eff.repoFullName, eff.branch, eff.repoUrl])
+  useEffect(() => { if (onSyncChange) onSyncChange(sync) }, [sync])
   const bump = (force = false) => setSeq((p) => ({ n: p.n + 1, force }))
 
   // 切换方式：目标与当前相同 → 无操作；已有连接配置时先确认再断开，避免残留配置被新模式误用。
@@ -902,24 +1175,43 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
   const onPush = async () => {
     const r = await run('push', () => api.post('/sync/push', undefined, SYNC_TIMEOUT_MS))
     if (r && r.ok) {
-      setNotice({ kind: 'ok', text: r.noChanges ? t('pushNoChanges') : t('pushDone', { n: r.fileCount }) })
+      setNotice({ kind: 'ok', text: (r.noChanges ? t('pushNoChanges') : t('pushDone', { n: r.fileCount })) + versionSuffix(t, r) })
       bump()
     }
   }
   const onRestorePreview = async () => {
     const r = await run('preview', () => api.get('/sync/preview', SYNC_TIMEOUT_MS))
     if (!r) return
-    if (!r.plan || r.total === 0) { setNotice({ kind: 'err', text: t('pullNoBackup', { name: eff.scenario || eff.branch || 'main' }) }); return }
+    if (!r.plan || r.total === 0) { setNotice({ kind: 'err', text: t('pullNoBackup', { name: eff.branch || 'main' }) }); return }
     setRestorePlan(r)
   }
   const onRestore = async () => {
-    if (!confirm(t('pullConfirm', { name: eff.scenario || eff.branch || 'main' }))) return
+    if (!confirm(t('pullConfirm', { name: eff.branch || 'main' }))) return
     const r = await run('pull', () => api.post('/sync/pull', undefined, SYNC_TIMEOUT_MS))
     if (r && r.ok) {
       setRestorePlan(null)
-      setNotice({ kind: 'ok', text: t('pulled', { name: eff.scenario || eff.branch || 'main', n: r.written.length, snap: r.safetySnapshot || '-', outcome: outcomeText(t, r.hmr) }) })
+      setNotice({ kind: 'ok', text: t('pulled', { name: eff.branch || 'main', n: r.written.length, snap: r.safetySnapshot || '-', outcome: outcomeText(t, r.hmr) }) + versionSuffix(t, r) })
       bump()
     }
+  }
+  /**
+   * 智能合并：宿主把本机 / 云端两个版本拷进合并工作区、创建一个无工作区的创造模式会话并把路径发进去；
+   * 这里只负责发起和跳转——接下来的合并（apply 提交 → 询问 → sync 同步）都在那个会话里完成。
+   * 宿主判定无需合并（只有一侧改过）时返回 409 + 原因，run 会把它原样显示在提示条上。
+   */
+  const onMerge = async () => {
+    const branch = eff.branch || 'main'
+    if (typeof confirm === 'function' && !confirm(t('mergeConfirm', { name: branch }))) return
+    const title = mergeSessionTitle(t, branch)
+    const r = await run('merge', () => api.post('/merge/begin', { title }, SYNC_TIMEOUT_MS).catch((e) => {
+      // 宿主是升级前加载的旧代码时没有这个接口（404）：说清楚怎么办，而不是一句「not found」
+      if (e && e.status === 404) throw new Error(t('mergeNeedsRestart'))
+      throw e
+    }))
+    if (!r || !r.sessionId) return
+    const opened = await openMergeSession(r.sessionId)
+    setNotice({ kind: opened ? 'ok' : 'err', text: opened ? t('mergeStarted') : t('mergeOpenFailed', { id: r.sessionId }) })
+    if (opened && typeof close === 'function') close()
   }
 
   const modeSeg = h(Segmented, {
@@ -934,6 +1226,13 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
     key: 'pull', busy: busy === 'pull', title: t('pullNow'), onClick: onRestorePreview,
     disabled: !!busy || !ready || !sync || sync.loading || !!sync.error || sync.neverPushed,
   }, t('pullNow'))
+  // 智能合并：两侧都有改动才有意义——已一致 / 云端还没配置 / 宿主不支持时禁用，悬停说明原因
+  const mergeBlock = status && status.merge && status.merge.supported === false ? t('mergeUnsupported', { reason: status.merge.reason || '' })
+    : sync && !sync.loading && !sync.error ? (sync.synced ? t('mergeSynced') : sync.neverPushed ? t('mergeNever') : '') : ''
+  const mergeBtn = h(Btn, {
+    key: 'merge', busy: busy === 'merge', onClick: onMerge, title: mergeBlock || t('mergeTitle'),
+    disabled: !!busy || !ready || !sync || sync.loading || !!sync.error || !!mergeBlock,
+  }, t('mergeNow'))
   const recheckBtn = ready && h(Btn, {
     key: 'recheck', disabled: !!busy || !sync || sync.loading || !!sync.refreshing, onClick: () => bump(true),
     title: `${t('recheck')} · ${refreshTitle(t, sync)}`,
@@ -946,7 +1245,7 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
 
   const restoreDrawer = restorePlan && h('div', { className: 'dmmc-sub' },
     h('div', { className: 'dmmc-row' },
-      h('strong', null, t('restorePreview', { name: restorePlan.scenario || restorePlan.branch || 'main' })),
+      h('strong', null, t('restorePreview', { name: restorePlan.branch || restorePlan.scenario || 'main' })),
       h('div', { className: 'dmmc-spacer' }),
       h(Btn, { primary: true, busy: busy === 'pull', disabled: !!busy, onClick: onRestore }, t('confirmPull')),
       h(Btn, { disabled: !!busy, onClick: () => setRestorePlan(null) }, t('gateCancel'))),
@@ -956,11 +1255,11 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
   const modeRow = h('div', { className: 'dmmc-row' },
     h('span', { className: 'dmmc-desc', style: { minWidth: 48 }, title: t('syncDesc') }, t('syncMode')),
     modeSeg)
-  // 收起 = 隐藏而非卸载：配置区里的仓库 / 场景列表只在挂载时读取一次（宿主缓存），
+  // 收起 = 隐藏而非卸载：配置区里的仓库 / 分支列表只在挂载时读取一次（宿主缓存），
   // 若收起时卸载、展开时重新挂载，就会再次读取并闪一下加载态——看起来像「点一下就刷新」
   const config = h('div', { className: 'dmmc-cfg', hidden: !open || undefined },
     modeRow,
-    // key = 托管方：切换 GitHub / Gitee 时整个托管方配置区重新挂载——仓库 / 场景列表、已输入的凭据、登录中间态
+    // key = 托管方：切换 GitHub / Gitee 时整个托管方配置区重新挂载——仓库 / 分支列表、已输入的凭据、登录中间态
     // 都属于原来的托管方，不能被原地复用到另一个托管方上（否则 GitHub 的仓库列表会出现在 Gitee 下面）
     providerOf(mode) && h(OAuthConfig, { key: providerOf(mode), t, status, eff, provider: providerOf(mode), busy, run, setNotice, refresh, bump, seq }),
     mode === 'url' && h(UrlSync, { t, status, eff, busy, run, setNotice }),
@@ -973,7 +1272,7 @@ function SyncCard({ t, status, eff, busy, run, setNotice, refresh }) {
       modeBadge,
       mode && h(SyncBadge, { t, sync, ready }),
       h('div', { className: 'dmmc-spacer' }),
-      pushBtn, pullBtn, recheckBtn,
+      pushBtn, pullBtn, mergeBtn, recheckBtn,
       toggle),
     // 后台 / 手动刷新失败但有旧结果：显示旧结果，并明确说明它是更早的
     sync && sync.refreshError && h(Note, { tone: 'warn' }, refreshTitle(t, sync)),
@@ -990,20 +1289,23 @@ const RESET_ICON = h('svg', { viewBox: '0 0 16 16', width: 14, height: 14, 'aria
   h('path', { d: 'M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4' }))
 
 /**
- * 刷新配置（与仓库 / 场景同款的行式布局）：下拉选手动 / 自动刷新；自动时跟一个「N 分钟刷新」输入框，
- * 框内尾部的 ⊗ 恢复默认 30 分钟。改动即保存（下拉切换立即保存；输入框失焦 / 回车保存）。
+ * 刷新（与仓库 / 分支同款的行式布局）：下拉选手动 / 自动刷新；自动时跟一个「N 分钟刷新」输入框，
+ * 框内尾部的 ⊗ 恢复默认 30 分钟；右侧为「更新提醒」复选框（默认不勾选）。改动即保存。
  */
 function RefreshPolicy({ t, eff, busy, run, setNotice }) {
   // hooks: 0 mins
   const [mins, setMins] = useState(String(eff.refreshIntervalMin || DEFAULT_REFRESH_MIN))
   useEffect(() => { setMins(String(eff.refreshIntervalMin || DEFAULT_REFRESH_MIN)) }, [eff.refreshIntervalMin])
   const auto = eff.autoRefresh !== false
+  const notify = eff.notifyRemoteUpdate === true
   const saved = eff.refreshIntervalMin || DEFAULT_REFRESH_MIN
   const n = parseInt(mins, 10)
   const valid = /^\d+$/.test(mins.trim()) && n >= 5 && n <= 1440
   const save = async (patch) => {
     const r = await run('save-refresh', () => api.put('/settings', patch))
     if (r && r.ok) setNotice({ kind: 'ok', text: t('saved') })
+    else if (r && r.nothing) setNotice({ kind: 'err', text: t('settingNeedsRestart') })
+    return r
   }
   const commitMins = async () => {
     if (!valid) { setMins(String(saved)); setNotice({ kind: 'err', text: t('refreshInvalid') }); return }
@@ -1030,7 +1332,17 @@ function RefreshPolicy({ t, eff, busy, run, setNotice }) {
           type: 'button', className: 'dmmc-input-reset', title: t('resetDefault', { n: DEFAULT_REFRESH_MIN }), 'aria-label': t('resetDefault', { n: DEFAULT_REFRESH_MIN }),
           disabled: !!busy || (valid && n === DEFAULT_REFRESH_MIN), onClick: () => { void resetMins() },
         }, RESET_ICON)),
-      auto && h('span', { className: 'dmmc-desc' }, t('refreshEveryMinutes'))))
+      auto && h('span', { className: 'dmmc-desc' }, t('refreshEveryMinutes')),
+      h('label', { className: 'dmmc-check dmmc-check-inline', title: t('notifyRemoteUpdateHint') },
+        h('input', {
+          type: 'checkbox', checked: notify, disabled: !!busy,
+          onChange: async (e) => {
+            const next = e.target.checked
+            const r = await save({ notifyRemoteUpdate: next })
+            if (r && r.ok) updateNoticeBus.setEnabled(next)
+          },
+        }),
+        h('span', null, t('notifyRemoteUpdate')))))
 }
 
 /** 客户端侧的托管方识别（与 src/git.js parseRepoUrl 同规则，用于正在输入的 URL） */
@@ -1090,7 +1402,7 @@ function UrlSync({ t, status, eff, busy, run, setNotice }) {
       eff.repoUrl && h(Btn, { danger: true, busy: busy === 'disconnect', disabled: !!busy, onClick: () => run('disconnect', () => api.post('/repo/disconnect')) }, t('disconnect'))))
 }
 
-// ── 托管方配置区（GitHub / Gitee 同一套流程）：登录 → 仓库 → 场景 → 刷新配置 → 退出 ──────
+// ── 托管方配置区（GitHub / Gitee 同一套流程）：登录 → 仓库 → 分支 → 刷新配置 → 退出 ──────
 
 /** 同步方式 → 托管方键（github | gitee）；url / 未启用 → null。 */
 function providerOf(mode) { return mode === 'gitee' ? 'gitee' : mode === 'github' ? 'github' : null }
@@ -1123,8 +1435,8 @@ function OAuthConfig({ t, status, eff, provider, busy, run, setNotice, refresh, 
   const steps = configured ? null : h('div', { className: 'dmmc-steps' },
     stepBadge(1, t('stepLogin'), gh.authorized ? 'done' : 'active'), '→',
     stepBadge(2, t('stepRepo'), gh.authorized && !configured ? 'active' : ''), '→',
-    stepBadge(3, t('stepScenario'), ''))
-  // 退出登录作用于整个托管方同步（删除令牌并断开仓库 / 场景配置），所以放在配置区最底部，而不是账号行里
+    stepBadge(3, t('stepBranch'), ''))
+  // 退出登录作用于整个托管方同步（删除令牌并断开仓库 / 分支配置），所以放在配置区最底部，而不是账号行里
   const logoutRow = gh.authorized && h('div', { className: 'dmmc-row', style: { borderTop: '1px solid var(--dsw-alias-border-l1)', paddingTop: 10 } },
     h('div', { className: 'dmmc-spacer' }),
     h(Btn, { danger: true, busy: busy === 'logout', disabled: !!busy, onClick: () => { if (confirm(t('logoutConfirm', { provider: label }))) run('logout', () => api.post('/oauth/logout?provider=' + provider)) } }, t('logout')))
@@ -1132,8 +1444,8 @@ function OAuthConfig({ t, status, eff, provider, busy, run, setNotice, refresh, 
     steps,
     h(OAuthLogin, { t, status, provider, busy, run, setNotice, refresh }),
     gh.authorized && h(RepoRow, { t, status, eff, provider, busy, run, setNotice, refresh, bump, seq }),
-    gh.authorized && configured && h(ScenarioSection, { t, status, eff, busy, run, setNotice, refresh, bump, seq }),
-    // 刷新配置作用于这份同步（缓存 / 后台刷新），放在仓库 / 场景之后、退出登录之前
+    gh.authorized && configured && h(BranchSection, { t, status, eff, busy, run, setNotice, refresh, bump, seq }),
+    // 刷新配置作用于这份同步（缓存 / 后台刷新），放在仓库 / 分支之后、退出登录之前
     configured && h(RefreshPolicy, { t, eff, busy, run, setNotice }),
     logoutRow)
 }
@@ -1144,27 +1456,62 @@ function OAuthConfig({ t, status, eff, provider, busy, run, setNotice, refresh, 
  * 应用凭据：GitHub 平时不需要碰（内置 Client ID 即可）；Gitee 必须填 Client Secret（换令牌 / 续期都要），
  * 所以缺配置时一直显示（跟随当前状态，而非挂载时的初值），配置后收起为一个小开关。
  */
+const CONNECT_TOKEN_APPLY_EMAIL = 'dsh_mm_config@163.com'
+const CONNECT_SERVER_REPO_URL = 'https://github.com/mm-bupt/dsh-mm-config-connect-server'
+const CONNECT_SERVER_REPO_NAME = 'mm-bupt/dsh-mm-config-connect-server'
+const CHEVRON_DOWN_ICON = h('svg', { viewBox: '0 0 12 12', width: 11, height: 11, 'aria-hidden': true, fill: 'none', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+  h('path', { d: 'M2.5 4.25L6 7.75l3.5-3.5' }))
+
 function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
-  // hooks: 0 clientId, 1 secret, 2 copied, 3 authUrl, 4 appOpen（用户手动展开应用凭据）, 5 pasted（手动完成登录：粘贴的回调地址）
+  // hooks: 0 clientId, 1 secret, 2 copied, 3 authUrl, 4 appOpen（用户手动展开应用凭据）, 5 pasted（直连模式手动完成）, 6 connectToken, 7 probe, 8 probeSeqRef
   const gh = providerStatus(status, provider)
   const flow = gh.flow || { phase: 'idle' }
   const pending = flow.phase === 'pending'
   const isGitee = provider === 'gitee'
+  // Gitee 双模式：connect（中转单点登录）| direct（自建应用回环回调）；未带 authMode 的旧状态夹具按 direct 处理保持兼容
+  const giteeMode = isGitee ? (gh.authMode === 'connect' ? 'connect' : 'direct') : null
+  const isGiteeConnect = giteeMode === 'connect'
   const label = t('mode' + provider[0].toUpperCase() + provider.slice(1))
   const q = '?provider=' + provider
   const [clientId, setClientId] = useState('')
   const [secret, setSecret] = useState('')
   const [copied, setCopied] = useState(false)
   const [authUrl, setAuthUrl] = useState('')
-  const needApp = isGitee ? (!gh.appConfigured || !gh.secretConfigured) : !gh.appConfigured
-  // 面板是否显示由「当前缺不缺配置」决定，不能只在挂载那一刻用 useState 初值算一次：账号行是原地重渲染的
-  // （GitHub → Gitee 切换、保存 / 失效后的 Secret 都是已挂载组件上 status 变化），初值停在 false 就会
-  // 「红字提示在下方填写，下面却既没有输入框也没有开关」。用户手动展开 / 收起只在配置齐全时才有意义。
+  const needApp = isGitee
+    ? (isGiteeConnect ? !gh.connectTokenConfigured : (!gh.appConfigured || !gh.secretConfigured))
+    : !gh.appConfigured
+  // 面板是否显示由「当前缺不缺配置」决定：缺凭据时常开，配置完成后默认折叠为「应用凭据 ▾」按钮，可手动下拉/上缩。
   const [appOpen, setAppOpen] = useState(false)
   const showApp = needApp || appOpen
   const [pasted, setPasted] = useState('')
+  const [connectToken, setConnectToken] = useState('')
+  const [probe, setProbe] = useState(null) // null | { state: 'probing'|'ok'|'err', error: string|null }
+  const probeSeqRef = useRef(0)
 
-  // 授权进行中：轮询宿主状态（GitHub 由宿主向 GitHub 轮询设备码；Gitee 由宿主等回调）
+  // 首次进入或重新探测时先转圈（绝不立即报「应用服务器不可连」），等待宿主满 6 秒超时仍不可连后才显示错误
+  const wantProbe = isGitee && isGiteeConnect && (!gh.authorized || showApp)
+  const probeState = probe
+    ? probe.state
+    : (gh.connectReachable === true ? 'ok' : (wantProbe ? 'probing' : 'idle'))
+  const probeError = (probe && probe.error) || t('connectUnreachable')
+  const connectReady = gh.connectConfigured !== false
+  const serverProbing = isGitee && isGiteeConnect && probeState === 'probing'
+  const serverUnreachable = isGitee && isGiteeConnect && (!connectReady || probeState === 'err')
+
+  const runProbe = async (force = false) => {
+    const seq = ++probeSeqRef.current
+    setProbe({ state: 'probing', error: null })
+    try {
+      const r = await api.get('/oauth/gitee/connect/probe' + (force ? '?refresh=1' : ''))
+      if (probeSeqRef.current !== seq) return
+      setProbe(r && r.reachable ? { state: 'ok', error: null } : { state: 'err', error: (r && r.error) || t('connectUnreachable') })
+    } catch {
+      if (probeSeqRef.current !== seq) return
+      setProbe({ state: 'err', error: t('connectUnreachable') })
+    }
+  }
+
+  // 授权进行中：轮询宿主状态（GitHub 由宿主向 GitHub 轮询设备码；Gitee 中转由宿主轮询中转服务、直连由宿主等回环回调）
   useEffect(() => {
     if (!pending) return
     const id = setInterval(async () => {
@@ -1180,6 +1527,12 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
     return () => clearInterval(id)
   }, [pending])
   useEffect(() => { setCopied(false) }, [flow.userCode])
+  // Gitee 中转模式：未登录或凭据面板展开时自动探测应用服务器连通性（不在界面暴露固定 IP；6 秒超时后才判不可连）
+  useEffect(() => {
+    if (!wantProbe) return
+    void runProbe(false)
+    return () => { probeSeqRef.current += 1 }
+  }, [wantProbe])
   // Gitee 授权页地址只存在组件状态里，页面刷新后会丢：进行中时向宿主取回（resume 不发起新流程），
   // 否则等待态里「打开 Gitee 授权页」按钮不见了，授权码过期后没法重新授权
   useEffect(() => {
@@ -1193,7 +1546,88 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
 
   const mins = flow.expiresAt ? Math.max(1, Math.ceil((flow.expiresAt - Date.now()) / 60000)) : 15
 
-  const appPanel = showApp && h('div', { className: 'dmmc-sub' },
+  const giteeModeRow = isGitee && h('div', { className: 'dmmc-row' },
+    h('label', null, t('giteeAuthMode')),
+    h(Segmented, {
+      value: giteeMode,
+      disabled: !!busy,
+      options: [['connect', t('giteeModeConnect')], ['direct', t('giteeModeDirect')]],
+      onChange: async (v) => {
+        if (v === giteeMode) return
+        setAuthUrl(''); setPasted('')
+        await run('gitee-auth-mode', () => api.put('/settings', { giteeAuthMode: v }))
+      },
+    }))
+
+  const connectPanel = isGitee && isGiteeConnect && h('div', { className: 'dmmc-sub' },
+    giteeModeRow,
+    h('div', { className: 'dmmc-row' },
+      h('label', null, t('connectServer')),
+      serverProbing && h('span', { className: 'dmmc-busy' }, h(Spinner), t('connectProbing')),
+      probeState === 'ok' && h(Badge, { tone: 'ok' }, h('span', { className: 'dmmc-dot' }), t('connectReachable')),
+      serverUnreachable && h(Badge, { tone: 'err' }, h('span', { className: 'dmmc-dot' }), t('connectUnreachable')),
+      h('div', { className: 'dmmc-spacer' }),
+      h(Btn, { busy: serverProbing, disabled: !!busy || serverProbing, onClick: () => runProbe(true) }, t('connectReprobe')),
+      h(Btn, {
+        busy: busy === 'test-connect',
+        disabled: !!busy || serverProbing || serverUnreachable || !(connectToken.trim() || gh.connectTokenConfigured),
+        onClick: async () => {
+          const r = await run('test-connect', () => api.post('/oauth/gitee/connect/test', {
+            ...(connectToken.trim() ? { token: connectToken.trim() } : {}),
+          }))
+          if (r && r.ok) {
+            setProbe({ state: 'ok', error: null })
+            setNotice({
+              kind: r.giteeConfigured ? 'ok' : 'warn',
+              text: r.giteeConfigured
+                ? t('connectTestOk', { name: r.tokenName || r.tokenId || '-' })
+                : t('connectTestNotReady', { name: r.tokenName || r.tokenId || '-' }),
+            })
+          }
+        },
+      }, t('testConnect'))),
+    h('div', { className: 'dmmc-row' },
+      h('label', null, t('giteeConnectToken')),
+      h('input', {
+        className: 'dmmc-input', type: 'password', value: connectToken,
+        placeholder: gh.connectTokenConfigured ? t('connectTokenConfigured') : t('connectTokenEmpty'),
+        onChange: (e) => setConnectToken(e.target.value),
+      }),
+      h(Btn, {
+        busy: busy === 'save-connect-token', disabled: !!busy || !connectToken.trim(),
+        onClick: async () => {
+          const r = await run('save-connect-token', () => api.put('/oauth/gitee/connect-token', { token: connectToken.trim() }))
+          if (r && r.ok) { setConnectToken(''); setNotice({ kind: 'ok', text: t('connectTokenSaved') }) }
+        },
+      }, t('saveConnectToken')),
+      gh.connectTokenConfigured && h(Btn, {
+        danger: true, busy: busy === 'clear-connect-token', disabled: !!busy,
+        onClick: async () => {
+          const r = await run('clear-connect-token', () => api.post('/oauth/gitee/connect-token/clear'))
+          if (r && r.ok) setNotice({ kind: 'ok', text: t('connectTokenCleared') })
+        },
+      }, t('clearConnectToken'))),
+    (() => {
+      const [noticeBefore, noticeAfter = ''] = t('connectNotice', { repo: '\0' }).split('\0')
+      const [mailBefore, mailAfter = ''] = t('connectTokenApplyHint', { email: '\0' }).split('\0')
+      return h(Note, { tone: 'warn' },
+        h('div', { className: 'dmmc-col', style: { gap: 6 } },
+          h('div', null,
+            noticeBefore,
+            h('a', { href: CONNECT_SERVER_REPO_URL, target: '_blank', rel: 'noopener noreferrer' }, CONNECT_SERVER_REPO_NAME),
+            noticeAfter),
+          h('div', { className: 'dmmc-row' },
+            h('span', null, mailBefore, h('a', { href: `mailto:${CONNECT_TOKEN_APPLY_EMAIL}` }, CONNECT_TOKEN_APPLY_EMAIL), mailAfter),
+            h('div', { className: 'dmmc-spacer' }),
+            h(Btn, {
+              onClick: async () => {
+                if (await copyText(CONNECT_TOKEN_APPLY_EMAIL)) setNotice({ kind: 'ok', text: t('emailCopied', { email: CONNECT_TOKEN_APPLY_EMAIL }) })
+              },
+            }, t('copyEmail')))))
+    })())
+
+  const directPanel = (!isGitee || !isGiteeConnect) && h('div', { className: 'dmmc-sub' },
+    giteeModeRow,
     h('div', { className: 'dmmc-row' },
       h('label', null, t('clientId')),
       h('input', { className: 'dmmc-input', value: clientId, placeholder: gh.appConfigured ? '' : (isGitee ? '91b11a…' : 'Ov23li…'), onChange: (e) => setClientId(e.target.value) }),
@@ -1218,8 +1652,14 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
       ' ', t('giteeSecretHint')),
     !isGitee && h('p', { className: 'dmmc-desc' }, t('clientIdHint')))
 
-  // 配置齐全时才给开关（缺配置时面板常开，没有可切换的状态）
-  const appToggle = isGitee && !needApp && h(Btn, { onClick: () => setAppOpen(!appOpen), 'aria-expanded': appOpen }, t('appCredentials'))
+  const appPanel = showApp && (isGiteeConnect ? connectPanel : directPanel)
+
+  // 配置齐全时才给开关（缺配置时面板常开，没有可切换的状态）；带下拉/上缩箭头指示展开与收起
+  const appToggle = isGitee && !needApp && h(Btn, {
+    onClick: () => setAppOpen(!appOpen),
+    'aria-expanded': appOpen,
+    title: appOpen ? t('hideAppCredentials') : t('showAppCredentials'),
+  }, t('appCredentials'), h('span', { className: 'dmmc-chevron-ud' + (appOpen ? ' dmmc-chevron-up' : '') }, CHEVRON_DOWN_ICON))
 
   let body
   if (gh.authorized) {
@@ -1242,9 +1682,17 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
     body = h('div', { className: 'dmmc-col' },
       h(Note, { tone: 'ok' }, h('div', null, t('deviceIntro', { min: mins })), codeRow),
       waitRow)
+  } else if (pending && isGitee && isGiteeConnect) {
+    const waitRow = h('div', { className: 'dmmc-row' },
+      h('span', { className: 'dmmc-busy' }, h(Spinner), t('loggingIn')),
+      h('div', { className: 'dmmc-spacer' }),
+      authUrl && h(Btn, { onClick: () => window.open(authUrl, '_blank') }, t('openGitee')),
+      h(Btn, { danger: true, disabled: !!busy, onClick: () => { setAuthUrl(''); run('oauth-cancel', () => api.post('/oauth/cancel' + q)) } }, t('cancelLogin')))
+    body = h('div', { className: 'dmmc-col' },
+      h(Note, { tone: 'ok' }, t('connectPendingHint')),
+      waitRow)
   } else if (pending && isGitee) {
-    // 回调地址 127.0.0.1:53198 指向的是浏览器所在的电脑：经反向代理 / 隧道访问 dsh 时它到不了宿主，
-    // 授权后会落在一个「无法访问」的页面上——code 和 state 就在那个页面的地址栏里，粘贴回来由宿主完成同一条换令牌路径
+    // 直连回环模式：回调地址 127.0.0.1:53198 指向的是浏览器所在的电脑；经反向代理 / 隧道访问 dsh 时提供手动粘贴兜底
     const remote = isRemoteOrigin()
     const completeManually = async () => {
       const text = pasted.trim()
@@ -1277,16 +1725,27 @@ function OAuthLogin({ t, status, provider, busy, run, setNotice, refresh }) {
       waitRow,
       manualPanel)
   } else {
+    const canBegin = isGitee
+      ? (isGiteeConnect ? (connectReady && !!gh.connectTokenConfigured && !serverProbing && !serverUnreachable) : (!!gh.appConfigured && !!gh.secretConfigured))
+      : !!gh.appConfigured
     body = h('div', { className: 'dmmc-col' },
       h('p', { className: 'dmmc-desc' }, t(isGitee ? 'oauthScopeNoteGitee' : 'oauthScopeNote')),
-      !gh.appConfigured && h(Note, { tone: 'error' }, t(isGitee ? 'appMissingGitee' : 'appMissing')),
-      isGitee && gh.appConfigured && !gh.secretConfigured && h(Note, { tone: 'error' }, t('secretMissing')),
+      !isGitee && !gh.appConfigured && h(Note, { tone: 'error' }, t('appMissing')),
+      isGitee && !isGiteeConnect && !gh.appConfigured && h(Note, { tone: 'error' }, t('appMissingGitee')),
+      isGitee && !isGiteeConnect && gh.appConfigured && !gh.secretConfigured && h(Note, { tone: 'error' }, t('secretMissing')),
+      serverProbing && !showApp && h('span', { className: 'dmmc-busy' }, h(Spinner), t('connectProbing')),
+      serverUnreachable && h(Note, { tone: 'error' },
+        h('div', { className: 'dmmc-row' },
+          h('span', null, probeError),
+          h('div', { className: 'dmmc-spacer' }),
+          h(Btn, { busy: serverProbing, disabled: !!busy || serverProbing, onClick: () => runProbe(true) }, t('connectReprobe')))),
+      isGitee && isGiteeConnect && !serverUnreachable && !gh.connectTokenConfigured && h(Note, { tone: 'error' }, t('connectTokenMissing')),
       flow.phase === 'error' && h(Note, { tone: 'error' }, flow.error),
       h('div', { className: 'dmmc-row' },
         h(Btn, {
-          primary: true, busy: busy === 'oauth-begin', disabled: !!busy || !gh.appConfigured || (isGitee && !gh.secretConfigured),
+          primary: true, busy: busy === 'oauth-begin', disabled: !!busy || !canBegin,
           // GitHub：先在点击的同步栈里打开设备码页（地址固定），再向宿主申请设备码——放到 await 之后会被浏览器当弹窗拦截。
-          // Gitee：授权页地址含本次的 state，必须等宿主返回；先在同一同步栈里开一个空白页，拿到地址后再导航，同样绕开弹窗拦截。
+          // Gitee：授权页地址含本次会话，必须等宿主返回；先在同一同步栈里开一个空白页，拿到地址后再导航，同样绕开弹窗拦截。
           onClick: async () => {
             if (!isGitee) {
               window.open(GITHUB_DEVICE_URL, '_blank')
@@ -1434,94 +1893,101 @@ function RepoRow({ t, status, eff, provider = 'github', busy, run, setNotice, re
     }),
     listOpen && h('div', { className: 'dmmc-list dmmc-combo-list', role: 'listbox' }, items))
 
-  const statusLine = !Array.isArray(repos)
-    ? h('span', { className: 'dmmc-desc' }, repos && repos.error ? t('repoLoadFailed', { err: repos.error }) : [h(Spinner, { key: 's' }), ' ', t('loadingRepos')])
-    : h('span', { className: 'dmmc-desc' }, query && matches.length !== list.length
-        ? t('repoCountFiltered', { n: matches.length, total: list.length })
-        : t('repoCount', { n: list.length }))
+  const loadingEl = repos === null && h('span', { className: 'dmmc-desc', style: { flex: 'none' } }, h(Spinner, { key: 's' }), ' ', t('loadingRepos'))
+  const loadError = repos && repos.error ? h(Note, { tone: 'error' }, t('repoLoadFailed', { err: repos.error })) : null
 
-  let action
+  const showCreate = !!(createTarget && !isConfigured && !listOpen)
+  const visPrivate = picked ? picked.private : (isConfigured ? eff.repoPrivate : null)
+  const visBadge = !showCreate && visPrivate !== null && h(Badge, { tone: visPrivate ? 'ok' : 'warn', title: (picked && picked.desc) || undefined }, visPrivate ? t('privateBadge') : t('publicBadge'))
+  const descEl = !showCreate && picked && picked.desc ? h('span', { className: 'dmmc-desc dmmc-repo-desc', title: picked.desc }, picked.desc) : null
+  const useBtn = !showCreate && picked && h(Btn, {
+    primary: true, busy: busy === 'repo-select', disabled: !!busy || isConfigured, title: isConfigured ? t('repoInUse', { name: eff.repoFullName }) : undefined,
+    onClick: async () => { const r = await selectRepo(picked.fullName, picked.private); if (r && r.ok) void load() },
+  }, t('useRepo'))
+
   // 新建面板只在列表收起时显示：输入过程中列表最后一项已经是「＋ 新建「X」」，点它或失焦后即出现面板
-  if (createTarget && !isConfigured && !listOpen) {
-    action = h('div', { className: 'dmmc-sub' },
-      h(Note, { tone: 'warn' }, t('repoMissingHint', { name: createFullName || defaultFullName })),
-      h('label', { className: 'dmmc-check' }, h('input', { type: 'checkbox', checked: isPrivate, onChange: (e) => setIsPrivate(e.target.checked) }), h('span', null, t('createPrivate'))),
-      !isPrivate && h(Note, { tone: 'error' }, t('createPublicWarn')),
-      h('div', { className: 'dmmc-row' },
-        h(Btn, { primary: true, danger: !isPrivate, busy: busy === 'repo-create', disabled: !!busy || !createTarget.name || !createTarget.owner, onClick: onCreate }, t('createRepoBtn')),
-        h('span', { className: 'dmmc-desc' }, t('repoHint', { name: defaultName }))))
-  } else if (picked) {
-    action = h('div', { className: 'dmmc-row' },
-      h(Badge, { tone: picked.private ? 'ok' : 'warn' }, picked.private ? t('privateBadge') : t('publicBadge')),
-      picked.desc && h('span', { className: 'dmmc-desc' }, picked.desc),
-      isConfigured && h('span', { className: 'dmmc-desc' }, t('repoInUse', { name: eff.repoFullName })),
-      h('div', { className: 'dmmc-spacer' }),
-      h(Btn, {
-        primary: true, busy: busy === 'repo-select', disabled: !!busy || isConfigured, title: isConfigured ? t('repoInUse', { name: eff.repoFullName }) : undefined,
-        onClick: async () => { const r = await selectRepo(picked.fullName, picked.private); if (r && r.ok) void load() },
-      }, t('useRepo')))
-  } else if (isConfigured) {
-    action = h('div', { className: 'dmmc-row' },
-      h(Badge, { tone: eff.repoPrivate ? 'ok' : 'warn' }, eff.repoPrivate ? t('privateBadge') : t('publicBadge')),
-      h('span', { className: 'dmmc-desc' }, t('repoInUse', { name: eff.repoFullName })))
-  }
+  const createPanel = showCreate && h('div', { className: 'dmmc-sub' },
+    h(Note, { tone: 'warn' }, t('repoMissingHint', { name: createFullName || defaultFullName })),
+    h('label', { className: 'dmmc-check' }, h('input', { type: 'checkbox', checked: isPrivate, onChange: (e) => setIsPrivate(e.target.checked) }), h('span', null, t('createPrivate'))),
+    !isPrivate && h(Note, { tone: 'error' }, t('createPublicWarn')),
+    h('div', { className: 'dmmc-row' },
+      h(Btn, { primary: true, danger: !isPrivate, busy: busy === 'repo-create', disabled: !!busy || !createTarget.name || !createTarget.owner, onClick: onCreate }, t('createRepoBtn')),
+      h('span', { className: 'dmmc-desc' }, t('repoHint', { name: defaultName }))))
 
+  const mainRow = h('div', { className: 'dmmc-row dmmc-combo-row' }, combo, visBadge, descEl, loadingEl, useBtn)
   return h('div', { className: 'dmmc-row' },
     h('span', { className: 'dmmc-desc', style: { minWidth: 48 } }, t('repo')),
-    h('div', { className: 'dmmc-col', style: { flex: 1, minWidth: 0 } },
-      h('div', { className: 'dmmc-row' }, combo, statusLine),
-      action))
+    loadError || createPanel
+      ? h('div', { className: 'dmmc-col', style: { flex: 1, minWidth: 0 } }, mainRow, loadError, createPanel)
+      : h('div', { style: { flex: 1, minWidth: 0 } }, mainRow))
 }
 
 /** 未同步闸门：同步（推送）或放弃后才能继续。 */
-function GatePanel({ t, sync, scenarioName, busy, onSync, onDiscard, onCancel }) {
+function GatePanel({ t, sync, branchName, busy, onSync, onDiscard, onCancel }) {
   const n = sync.added.length + sync.changed.length + sync.removed.length
   const detail = sync.neverPushed
-    ? t('unsyncedNever', { name: scenarioName })
-    : t('unsyncedChanges', { name: scenarioName, n, a: sync.added.length, c: sync.changed.length, r: sync.removed.length })
+    ? t('unsyncedNever', { name: branchName })
+    : t('unsyncedChanges', { name: branchName, n, a: sync.added.length, c: sync.changed.length, r: sync.removed.length })
   return h('div', { className: 'dmmc-gate' },
     h('div', { className: 'dmmc-gate-title' }, t('unsyncedTitle')),
     h('div', null, detail),
     h('div', { className: 'dmmc-row' },
       h(Btn, { primary: true, busy: busy === 'push', disabled: !!busy, onClick: onSync }, t('gateSync')),
-      h('span', { className: 'dmmc-desc' }, t('gateSyncHint', { name: scenarioName }))),
+      h('span', { className: 'dmmc-desc' }, t('gateSyncHint', { name: branchName }))),
     h('div', { className: 'dmmc-row' },
       h(Btn, { danger: true, disabled: !!busy, onClick: onDiscard }, t('gateDiscard')),
       h('span', { className: 'dmmc-desc' }, t('gateDiscardHint'))),
     h('div', { className: 'dmmc-row' }, h(Btn, { disabled: !!busy, onClick: onCancel }, t('gateCancel'))))
 }
 
-/** 场景区：当前场景 + 列表（末尾「＋ 新建场景」按钮，点击展开表单）+ 切换闸门/预览。 */
-function ScenarioSection({ t, status, eff, busy, run, setNotice, refresh, bump, seq }) {
-  const current = eff.scenario || 'main'
-  // hooks: 0 list, 1 creating, 2 pick, 3 preview, 4 discard, 5 gate, 6 pendingAction, 7 newName, 8 from
-  const [list, setList] = useState(null)        // null=加载中；{error}=失败
-  const [creating, setCreating] = useState(false)
-  const [pick, setPick] = useState('')
+/** 客户端侧的分支名合法性检查（与 src/branch.js validateBranchName 同规则，用于判定输入是否可作为新建目标）。 */
+function isValidBranchName(raw) {
+  const n = String(raw || '').trim()
+  if (!n || n.length > 100) return false
+  if (n.startsWith('/') || n.endsWith('/') || n.includes('//')) return false
+  if (n.includes('..') || n.includes('@{')) return false
+  if (/^[0-9]+$/.test(n)) return false
+  return n.split('/').every((seg) => /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(seg) && !/\.lock$/i.test(seg))
+}
+
+/**
+ * 分支行：与仓库行同款的可输入筛选组合框，单行显示。
+ * 输入即按分支名过滤已有分支（不区分大小写）；精确命中已有分支时聚焦即见全列表、当前项高亮；
+ * 列表最后一项恒为「＋ 新建」：输入合法且不存在的分支名时直接以它为新建目标（收起下拉后展开新建面板），
+ * 否则为「＋ 新建其它分支…」（清空输入等待输入新分支名）。选择已有非当前分支后点「使用该分支」走切换预览与未同步闸门。
+ */
+function BranchSection({ t, status, eff, busy, run, setNotice, refresh, bump, seq }) {
+  const current = eff.branch || 'main'
+  // hooks: 0 list, 1 pick, 2 listOpen, 3 preview, 4 discard, 5 gate, 6 pendingAction, 7 from, 8 inputRef
+  const [list, setList] = useState(null)        // null=加载中；{error}=失败；数组=已加载
+  const [pick, setPick] = useState(current)     // 输入框文字：当前分支，或用户筛选/输入的分支名
+  const [listOpen, setListOpen] = useState(false)
   const [preview, setPreview] = useState(null)
   const [discard, setDiscard] = useState(false)
   const [gate, setGate] = useState(null)         // { sync }
-  const [pendingAction, setPendingAction] = useState(null) // { kind, run }
-  const [newName, setNewName] = useState('')
+  const [pendingAction, setPendingAction] = useState(null) // { kind, target, run }
   const [from, setFrom] = useState(current)
+  const inputRef = useRef(null)
+
+  const closeAll = () => { setPreview(null); setGate(null); setPendingAction(null); setDiscard(false) }
 
   // force=false 读宿主缓存（打开页面不再现算）；force=true（标题行 ⟳）强制刷新
   const load = async (force = false) => {
     setList((cur) => (Array.isArray(cur) ? cur : null))
     try {
-      const r = await api.post('/scenario/list' + (force ? '?refresh=1' : ''), undefined, SYNC_TIMEOUT_MS)
-      setList(r.scenarios || [])
+      const r = await api.post('/branch/list' + (force ? '?refresh=1' : ''), undefined, SYNC_TIMEOUT_MS)
+      setList(r.branches || [])
       setFrom((f) => f || current)
     } catch (e) { setList({ error: String(e && e.message || e) }) }
   }
-  // 仓库 / 场景变化、以及推送/恢复/切换后（seq）重新读取（这些操作已让宿主缓存失效）；标题行 ⟳（seq.force）同时强制刷新本列表
-  useEffect(() => { void load(!!(seq && seq.force)) }, [eff.repoFullName, eff.scenario, seq])
-
-  const closeAll = () => { setPreview(null); setGate(null); setPendingAction(null); setDiscard(false); setPick('') }
+  // 仓库 / 分支变化、以及推送/恢复/切换后（seq）重新读取（这些操作已让宿主缓存失效）；标题行 ⟳（seq.force）同时强制刷新本列表
+  useEffect(() => { void load(!!(seq && seq.force)) }, [eff.repoFullName, eff.branch, seq])
+  // 外部切换仓库或分支成功后，输入框与默认来源同步到当前分支
+  useEffect(() => { setPick(current); setFrom(current); closeAll() }, [eff.repoFullName, current])
 
   /** 执行动作并拦截 409 UNSYNCED → 弹闸门。 */
-  const gated = async (kind, action) => {
-    const r = await run('scenario', async () => {
+  const gated = async (kind, target, action) => {
+    const r = await run('branch', async () => {
       try { return { ok: true, result: await action(false) } }
       catch (e) {
         if (e && e.code === 'UNSYNCED') return { gated: true, sync: e.sync }
@@ -1529,34 +1995,32 @@ function ScenarioSection({ t, status, eff, busy, run, setNotice, refresh, bump, 
       }
     })
     if (!r) return null
-    if (r.gated) { setPendingAction({ kind, run: action }); setGate({ sync: r.sync }); return null }
+    if (r.gated) { setPendingAction({ kind, target, run: action }); setGate({ sync: r.sync }); return null }
     return r.result
   }
 
   /** 切换：先预览（含同步状态）；未同步则闸门，否则进入确认面板。 */
   const switchAction = (name) => async (disc) => {
-    const p = await api.post('/scenario/preview', { scenario: name }, SYNC_TIMEOUT_MS)
+    const p = await api.post('/branch/preview', { branch: name }, SYNC_TIMEOUT_MS)
     setPreview(p)
     setDiscard(disc)
     setGate(!p.unsynced.synced && !disc ? { sync: p.unsynced } : null)
     return p
   }
   const startSwitch = async (name) => {
-    setPick(name)
     setPreview(null)
-    setCreating(false)
-    await gated('switch', switchAction(name))
+    await gated('switch', name, switchAction(name))
   }
 
   const onGateSync = async () => {
     const p = await run('push', () => api.post('/sync/push', undefined, SYNC_TIMEOUT_MS))
     if (!p) return
-    setNotice({ kind: 'ok', text: p.noChanges ? t('pushNoChanges') : t('pushDone', { n: p.fileCount }) })
+    setNotice({ kind: 'ok', text: (p.noChanges ? t('pushNoChanges') : t('pushDone', { n: p.fileCount })) + versionSuffix(t, p) })
     bump()
     setGate(null)
     const pending = pendingAction
     setPendingAction(null)
-    if (pending) await gated(pending.kind, pending.run)
+    if (pending) await gated(pending.kind, pending.target, pending.run)
   }
 
   const onGateDiscard = async () => {
@@ -1566,32 +2030,32 @@ function ScenarioSection({ t, status, eff, busy, run, setNotice, refresh, bump, 
     setPendingAction(null)
     if (!pending) return
     if (pending.kind === 'switch') {
-      await gated('switch', async () => { const p = await switchAction(pick)(true); setDiscard(true); setGate(null); return p })
+      await gated('switch', pending.target, async () => { const p = await switchAction(pending.target)(true); setDiscard(true); setGate(null); return p })
       return
     }
-    const r = await run('scenario', async () => {
+    const r = await run('branch', async () => {
       try { return await pending.run(true) } catch (e) { if (e && e.code === 'UNSYNCED') { setGate({ sync: e.sync }); setPendingAction(pending); return null } throw e }
     })
     if (r && r.ok) onCreated(r)
   }
 
   const onCreated = (r) => {
-    setNotice({ kind: 'ok', text: t('scenarioCreated', { s: r.scenario, b: r.branch, pushed: r.pushed ? t('branchPushed') : t('branchPending') }) })
-    setCreating(false)
-    setNewName('')
+    setNotice({ kind: 'ok', text: t('branchCreated', { b: r.branch, pushed: r.pushed ? t('branchPushed') : t('branchPending') }) })
+    setPick(r.branch)
+    closeAll()
     bump()
   }
 
   const confirmSwitch = async () => {
     if (!preview) return
-    const name = preview.scenario
-    const r = await run('scenario-switch', async () => {
+    const name = preview.branch
+    const r = await run('branch-switch', async () => {
       try {
-        return await api.post('/scenario/switch', { scenario: name, discardLocal: discard }, SYNC_TIMEOUT_MS)
+        return await api.post('/branch/switch', { branch: name, discardLocal: discard }, SYNC_TIMEOUT_MS)
       } catch (e) {
         if (e && e.code === 'UNSYNCED') {
           setGate({ sync: e.sync })
-          setPendingAction({ kind: 'switch', run: switchAction(name) })
+          setPendingAction({ kind: 'switch', target: name, run: switchAction(name) })
           return null
         }
         throw e
@@ -1601,187 +2065,120 @@ function ScenarioSection({ t, status, eff, busy, run, setNotice, refresh, bump, 
     const applied = r.applied
       ? t('switchedApplied', { n: r.applied.written.length, snap: r.applied.safetySnapshot || '-', outcome: r.applied.hmr && r.applied.hmr.state !== 'none' ? '，' + outcomeText(t, r.applied.hmr) : '' })
       : t('switchedKept')
-    setNotice({ kind: 'ok', text: t('switched', { s: r.scenario, applied }) })
+    setNotice({ kind: 'ok', text: t('switched', { b: r.branch, applied }) })
+    setPick(r.branch)
     closeAll()
     bump()
   }
 
-  const create = async () => {
-    const name = newName.trim()
-    if (!name) return
-    const r = await gated('create', async (disc) => api.post('/scenario/create', { name, from, discardLocal: disc }, SYNC_TIMEOUT_MS))
+  const create = async (name) => {
+    const target = String(name || '').trim()
+    if (!target) return
+    const r = await gated('create', target, async (disc) => api.post('/branch/create', { name: target, from: validFrom, discardLocal: disc }, SYNC_TIMEOUT_MS))
     if (r && r.ok) onCreated(r)
   }
 
-  // ── 渲染 ──
-  const scenarios = Array.isArray(list) ? list : []
-  const rows = scenarios.map((s) => {
-    const badges = [
-      s.current && h(Badge, { key: 'cur', tone: 'ok' }, t('currentBadge')),
-      !s.hasRemote && h(Badge, { key: 'nr', tone: 'warn' }, t('noRemote')),
-    ].filter(Boolean)
-    const btn = !s.current && h(Btn, { key: 'sw', disabled: !!busy, onClick: () => startSwitch(s.name) }, t('switchTo'))
-    return h('div', { key: s.name, className: 'dmmc-li' + (s.current ? ' dmmc-li-current' : '') },
-      h('span', { className: 'dmmc-mono', style: { flex: 1 } }, s.name),
-      h('span', { className: 'dmmc-desc', style: { flex: 1 } }, s.branch),
-      badges, btn)
-  })
+  // ── 筛选与组合框选项 ──
+  const branchList = Array.isArray(list) ? list : []
+  const byName = new Map(branchList.map((b) => [b.name, b]))
+  const text = pick.trim()
+  const picked = byName.get(text)
+  const isCurrent = text === current
+  // 精确命中已有分支（如初始显示的当前分支）时不过滤：聚焦即见全列表、当前项高亮；输入新内容才按它筛选
+  const query = picked ? '' : text.toLowerCase()
+  const matches = query ? branchList.filter((b) => b.name.toLowerCase().includes(query)) : branchList
+  const shown = matches.slice(0, REPO_LIST_MAX)
+  const createTarget = text && !picked && !isCurrent && isValidBranchName(text) ? text : ''
 
-  let createRow
-  if (creating) {
-    const fromOptions = (scenarios.length ? scenarios : [{ name: current }]).map((s) => h('option', { key: s.name, value: s.name }, s.name === current ? `${s.name}（${t('currentBadge')}）` : s.name))
-    createRow = h('div', { className: 'dmmc-sub' },
-      h('div', { className: 'dmmc-row' },
-        h('label', null, t('scenarioName')),
-        h('input', { className: 'dmmc-input', value: newName, placeholder: 'work', onChange: (e) => setNewName(e.target.value) }),
-        h('label', null, t('inheritFrom')),
-        h('select', { className: 'dmmc-select', value: from, onChange: (e) => setFrom(e.target.value) }, fromOptions),
-        h(Btn, { primary: true, busy: busy === 'scenario-create', disabled: !!busy || !newName.trim() || !scenarios.length, onClick: create }, t('createScenario')),
-        h(Btn, { disabled: !!busy, onClick: () => setCreating(false) }, t('cancelCreate'))),
-      h('p', { className: 'dmmc-desc' }, t('scenarioInheritHint')))
-  } else {
-    createRow = h('div', { className: 'dmmc-li dmmc-li-btn' },
-      h(Btn, { disabled: !!busy, onClick: () => { setCreating(true); setNewName(''); setFrom(current) } }, t('newScenarioBtn')))
+  const choose = (name) => { setPick(name); setListOpen(false); closeAll() }
+  const keepFocus = (e) => e.preventDefault()
+  const items = shown.map((b) => h('div', {
+    key: b.name, role: 'option', 'aria-selected': b.name === text,
+    className: 'dmmc-li' + (b.name === text ? ' dmmc-li-current' : ''),
+    onMouseDown: keepFocus, onClick: () => choose(b.name),
+  },
+    h('span', { className: 'dmmc-mono', style: { flex: 1 } }, b.name),
+    b.current && h(Badge, { tone: 'ok' }, t('currentBadge')),
+    !b.hasRemote && h(Badge, { tone: 'warn' }, t('noRemote'))))
+  if (matches.length > REPO_LIST_MAX) {
+    items.push(h('div', { key: '__more', className: 'dmmc-li dmmc-li-btn dmmc-desc' }, t('repoMoreItems', { n: matches.length - REPO_LIST_MAX })))
   }
+  // 最后一项恒为「＋ 新建」
+  items.push(createTarget
+    ? h('div', { key: '__new', role: 'option', className: 'dmmc-li dmmc-li-btn', onMouseDown: keepFocus, onClick: () => setListOpen(false) },
+        h('span', { className: 'dmmc-mono', style: { flex: 1 } }, `＋ ${t('createAs', { name: createTarget })}`))
+    : h('div', { key: '__new-other', role: 'option', className: 'dmmc-li dmmc-li-btn', onMouseDown: keepFocus,
+        onClick: () => { setPick(''); setListOpen(true); closeAll(); if (inputRef.current && inputRef.current.focus) inputRef.current.focus() } },
+        h('span', { className: 'dmmc-mono', style: { flex: 1 } }, `＋ ${t('branchNewOther')}`)))
 
-  const listError = list && list.error ? h(Note, { tone: 'error' }, t('scenarioListFailed', { err: list.error })) : null
-  const loading = list === null && h('span', { className: 'dmmc-busy' }, h(Spinner), t('busyScenarios'))
+  const combo = h('div', { className: 'dmmc-combo' },
+    h('input', {
+      ref: inputRef, className: 'dmmc-input', type: 'text', value: pick, disabled: !!busy, placeholder: t('branchFilterPlaceholder'),
+      role: 'combobox', 'aria-expanded': listOpen, 'aria-autocomplete': 'list', autoComplete: 'off', spellCheck: false,
+      onChange: (e) => { setPick(e.target.value); setListOpen(true); closeAll() },
+      onFocus: (e) => { setListOpen(true); if (e.target && e.target.select) e.target.select() },
+      onBlur: () => { setTimeout(() => setListOpen(false), 120) },
+      onKeyDown: (e) => {
+        if (e.key === 'Escape') { setListOpen(false); e.target.blur() }
+        else if (e.key === 'ArrowDown') { setListOpen(true); e.preventDefault() }
+        else if (e.key === 'Enter') {
+          if (picked || createTarget) { setListOpen(false); e.preventDefault() }
+          else if (matches.length === 1) { choose(matches[0].name); e.preventDefault() }
+        }
+      },
+    }),
+    listOpen && h('div', { className: 'dmmc-list dmmc-combo-list', role: 'listbox' }, items))
+
+  const loadingEl = list === null && h('span', { className: 'dmmc-desc', style: { flex: 'none' } }, h(Spinner, { key: 's' }), ' ', t('busyBranches'))
+  const loadError = list && list.error ? h(Note, { tone: 'error' }, t('branchListFailed', { err: list.error })) : null
+
+  const showCreate = !!(createTarget && Array.isArray(list) && !listOpen && !gate && !preview)
+  const remoteBadge = !showCreate && picked && !picked.hasRemote && h(Badge, { tone: 'warn' }, t('noRemote'))
+  const useBtn = !showCreate && picked && h(Btn, {
+    primary: true, busy: busy === 'branch-switch' || busy === 'branch', disabled: !!busy || isCurrent,
+    title: isCurrent ? t('branchCurrent', { name: current }) : undefined,
+    onClick: () => startSwitch(picked.name),
+  }, t('useBranch'))
+
+  const fromItems = branchList.length ? branchList : [{ name: current }]
+  const validFrom = fromItems.some((b) => b.name === from) ? from : fromItems[0].name
+  const createPanel = showCreate && h('div', { className: 'dmmc-sub' },
+    h(Note, { tone: 'warn' }, t('branchMissingHint', { name: createTarget })),
+    h('div', { className: 'dmmc-row' },
+      h('label', null, t('inheritFrom')),
+      h('select', { className: 'dmmc-select', value: validFrom, onChange: (e) => setFrom(e.target.value) },
+        fromItems.map((b) => h('option', { key: b.name, value: b.name }, b.name === current ? `${b.name}（${t('currentBadge')}）` : b.name))),
+      h(Btn, { primary: true, busy: busy === 'branch-create', disabled: !!busy, onClick: () => create(createTarget) }, t('createBranchBtn')),
+      h('span', { className: 'dmmc-desc' }, t('branchInheritHint'))))
 
   let previewPanel = null
   if (!gate && preview) {
     const previewBody = !preview.hasBackup
       ? h(Note, null, t('targetNoBackup'))
-      : h('div', { className: 'dmmc-col' }, h('p', { className: 'dmmc-desc' }, t('applyFromScenario', { s: preview.scenario })), h(PlanList, { t, plan: preview.plan }))
+      : h('div', { className: 'dmmc-col' }, h('p', { className: 'dmmc-desc' }, t('applyFromBranch', { b: preview.branch })), h(PlanList, { t, plan: preview.plan }))
     previewPanel = h('div', { className: 'dmmc-sub' },
       h('div', { className: 'dmmc-row' },
-        h('strong', null, t('switchPreview', { s: preview.scenario })),
+        h('strong', null, t('switchPreview', { b: preview.branch })),
         h('div', { className: 'dmmc-spacer' }),
-        h(Btn, { primary: true, danger: discard, busy: busy === 'scenario-switch', disabled: !!busy, onClick: confirmSwitch }, t('confirmSwitch')),
+        h(Btn, { primary: true, danger: discard, busy: busy === 'branch-switch', disabled: !!busy, onClick: confirmSwitch }, t('confirmSwitch')),
         h(Btn, { disabled: !!busy, onClick: closeAll }, t('gateCancel'))),
       discard && h(Note, { tone: 'warn' }, t('gateDiscard')),
       previewBody)
   }
 
+  const mainRow = h('div', { className: 'dmmc-row dmmc-combo-row' }, combo, remoteBadge, loadingEl, useBtn)
+  const hasBelow = !!(loadError || createPanel || gate || previewPanel)
   return h('div', { className: 'dmmc-row' },
-    h('span', { className: 'dmmc-desc', style: { minWidth: 48 }, title: t('scenarioDesc') }, t('scenario')),
-    h('div', { className: 'dmmc-col', style: { flex: 1, minWidth: 0 } },
-      h('div', { className: 'dmmc-row' },
-        h(Badge, { tone: 'ok' }, h('span', { className: 'dmmc-dot' }), t('scenarioCurrent', { name: current }), ' (', branchOf(current), ')'),
-        h('div', { className: 'dmmc-spacer' }),
-        loading),
-      listError,
-      list && !list.error && h('div', { className: 'dmmc-list' }, rows, createRow),
-      gate && h(GatePanel, { t, sync: gate.sync, scenarioName: current, busy, onSync: onGateSync, onDiscard: onGateDiscard, onCancel: closeAll }),
-      previewPanel))
+    h('span', { className: 'dmmc-desc', style: { minWidth: 48 }, title: t('branchDesc') }, t('branch')),
+    hasBelow
+      ? h('div', { className: 'dmmc-col', style: { flex: 1, minWidth: 0 } },
+          mainRow, loadError, createPanel,
+          gate && h(GatePanel, { t, sync: gate.sync, branchName: current, busy, onSync: onGateSync, onDiscard: onGateDiscard, onCancel: closeAll }),
+          previewPanel)
+      : h('div', { style: { flex: 1, minWidth: 0 } }, mainRow))
 }
 
-// ── 备份 / 快照 ────────────────────────────────────────────────────────────
-
-function BackupCard({ t, busy, run, setNotice }) {
-  const [snapshots, setSnapshots] = useState(null)
-  const [restorePlan, setRestorePlan] = useState(null) // {name, plan}
-  const load = async () => {
-    try {
-      const r = await api.get('/snapshots')
-      setSnapshots(r.snapshots || [])
-    } catch (e) { setNotice({ kind: 'err', text: String(e && e.message || e) }) }
-  }
-  useEffect(() => { void load() }, [])
-  const snapshotBtn = h(Btn, {
-    primary: true, busy: busy === 'snapshot', disabled: !!busy,
-    onClick: async () => {
-      const r = await run('snapshot', () => api.post('/snapshot', {}))
-      if (r && r.ok) { setNotice({ kind: 'ok', text: `${r.name}（${r.count} ${t('files')} · ${fmtBytes(r.bytes)}）` }); await load() }
-    },
-  }, t('snapshotNow'))
-  const exportBtn = h(Btn, {
-    busy: busy === 'export', disabled: !!busy,
-    onClick: async () => {
-      await run('export', async () => {
-        const res = await fetch(API + '/export')
-        if (!res.ok) { let b = null; try { b = await res.json() } catch { /* ignore */ } throw new Error((b && b.error) || `HTTP ${res.status}`) }
-        const disposition = res.headers.get('content-disposition') || ''
-        const m = disposition.match(/filename="([^"]+)"/)
-        downloadBlob(await res.blob(), m ? m[1] : 'dsh-mm-config-backup.zip')
-        return {}
-      })
-    },
-  }, t('exportZip'))
-  const listEl = snapshots && snapshots.length > 0 && h('div', { className: 'dmmc-list' },
-    snapshots.map((s) => h('div', { className: 'dmmc-li', key: s.name },
-      h('span', { className: 'dmmc-mono', style: { flex: 1 }, title: s.name }, s.name),
-      h('span', { className: 'dmmc-desc' }, `${fmtTime(s.createdAt, '-')} · ${fmtBytes(s.size)}`),
-      h(Btn, { disabled: !!busy, onClick: async () => {
-        const r = await run('restore-preview', () => api.post('/snapshots/preview', { name: s.name }))
-        if (r && r.plan) setRestorePlan({ name: s.name, plan: r.plan })
-      } }, t('restore')),
-      h(Btn, { disabled: !!busy, onClick: async () => {
-        await run('export', async () => {
-          const res = await fetch(API + '/snapshots/download?name=' + encodeURIComponent(s.name))
-          if (!res.ok) throw new Error(`HTTP ${res.status}`)
-          downloadBlob(await res.blob(), s.name)
-          return {}
-        })
-      } }, t('download')),
-      h(Btn, { danger: true, disabled: !!busy, onClick: async () => {
-        if (!confirm(t('deleteConfirm', { name: s.name }))) return
-        const r = await run('delete-snap', () => api.post('/snapshots/delete', { name: s.name }))
-        if (r && r.ok) await load()
-      } }, t('deleteIt')))))
-  const restoreEl = restorePlan && h('div', { className: 'dmmc-col' },
-    h(PlanList, { t, plan: restorePlan.plan }),
-    h('div', { className: 'dmmc-row' },
-      h(Btn, { primary: true, busy: busy === 'restore', disabled: !!busy, onClick: async () => {
-        if (!confirm(t('restoreConfirm', { name: restorePlan.name }))) return
-        const r = await run('restore', () => api.post('/snapshots/restore', { name: restorePlan.name }))
-        if (r && r.ok) { setRestorePlan(null); setNotice({ kind: 'ok', text: t('restored', { n: r.written.length, snap: r.safetySnapshot || '-', outcome: outcomeText(t, r.hmr) }) }); await load() }
-      } }, t('restore')),
-      h(Btn, { disabled: !!busy, onClick: () => setRestorePlan(null) }, t('importCancel'))))
-  return h(Card, { title: t('backup'), desc: t('backupDesc') },
-    h('div', { className: 'dmmc-row' }, snapshotBtn, exportBtn),
-    h('div', { className: 'dmmc-row' }, h('label', null, t('snapshots')), h('div', { className: 'dmmc-spacer' }), h(Btn, { onClick: load }, t('refresh'))),
-    snapshots && snapshots.length === 0 && h('p', { className: 'dmmc-desc' }, t('noSnapshots')),
-    listEl,
-    restoreEl)
-}
-
-// ── 导入 ───────────────────────────────────────────────────────────────────
-
-function ImportCard({ t, busy, run, setNotice }) {
-  const fileRef = useRef(null)
-  const [pending, setPending] = useState(null) // {buf, manifest, plan, name}
-  const pendingEl = pending && h('div', { className: 'dmmc-col' },
-    h('div', { className: 'dmmc-row' },
-      h('span', { className: 'dmmc-mono', style: { flex: 1 } }, pending.name),
-      h(Badge, null, `${pending.plan.length} ${t('files')}`),
-      pending.manifest && pending.manifest.includeCredentials === true && h(Badge, { tone: 'warn' }, '.credentials.yaml')),
-    pending.manifest && pending.manifest.createdAt && h('p', { className: 'dmmc-desc' }, `${t('importPlan')} · ${fmtTime(pending.manifest.createdAt, '-')}${pending.manifest.host ? ' · ' + pending.manifest.host : ''}`),
-    h(PlanList, { t, plan: pending.plan }),
-    h('div', { className: 'dmmc-row' },
-      h(Btn, { primary: true, busy: busy === 'import-apply', disabled: !!busy, onClick: async () => {
-        const r = await run('import-apply', () => api.upload('/import/apply', pending.buf))
-        if (r && r.ok) { setPending(null); setNotice({ kind: 'ok', text: t('imported', { n: r.written.length, snap: r.safetySnapshot || '-', outcome: outcomeText(t, r.hmr) }) }) }
-      } }, t('importApply')),
-      h(Btn, { disabled: !!busy, onClick: () => setPending(null) }, t('importCancel'))))
-  return h(Card, { title: t('importTitle'), desc: t('importDesc') },
-    h('input', {
-      ref: fileRef, type: 'file', accept: '.zip,application/zip', style: { display: 'none' },
-      onChange: async (e) => {
-        const file = e.target.files && e.target.files[0]
-        e.target.value = ''
-        if (!file) return
-        await run('import-preview', async () => {
-          const buf = await file.arrayBuffer()
-          const r = await api.upload('/import/preview', buf)
-          if (r && r.plan) { setPending({ buf, manifest: r.manifest, plan: r.plan, name: file.name }) }
-          return {}
-        })
-      },
-    }),
-    h('div', { className: 'dmmc-row' },
-      h(Btn, { busy: busy === 'import-preview', disabled: !!busy, onClick: () => fileRef.current && fileRef.current.click() }, t('pickFile'))),
-    pendingEl)
-}
+// ── 回写预览清单 ───────────────────────────────────────────────────────────
 
 /**
  * 预览清单：每个文件一行（路径 / 敏感⚠ / 新增·覆盖·相同 / 生效方式），顶上一行汇总「N 个热生效，M 个需重启」。
@@ -1807,44 +2204,58 @@ function PlanList({ t, plan }) {
         h(Badge, { tone: tone[p.action] }, t('plan' + p.action[0].toUpperCase() + p.action.slice(1)))))))
 }
 
-// ── 范围 ───────────────────────────────────────────────────────────────────
+// ── 全局更新提醒浮层（挂载在 shell.overlay，独立于设置页）────────────────────
 
-function ScopeCard({ t, eff, busy, run, setNotice }) {
-  const [includeCredentials, setIncludeCredentials] = useState(eff.includeCredentials === true)
-  const [extraIncludes, setExtraIncludes] = useState(eff.extraIncludes || '')
-  const [extraExcludes, setExtraExcludes] = useState(eff.extraExcludes || '')
-  const [list, setList] = useState(null)
+const OVERLAY_STYLE = `
+ .dmmc-toast { position: fixed; right: 20px; bottom: 20px; z-index: 60; pointer-events: auto; width: 340px; max-width: calc(100vw - 40px); background: var(--dsw-alias-bg-overlay, var(--dsw-alias-bg-layer-1)); border: 1px solid var(--dsw-alias-border-l2); border-left: 3px solid var(--dsw-alias-brand-primary); border-radius: 10px; padding: 12px 14px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--dsw-alias-label-primary); line-height: 1.5; }
+ .dmmc-toast-head { display: flex; align-items: center; gap: 8px; }
+ .dmmc-toast-title { font-weight: 600; font-size: 13px; }
+ .dmmc-toast-body { color: var(--dsw-alias-label-secondary); }
+ .dmmc-toast-actions { display: flex; justify-content: flex-end; gap: 8px; }
+ .dmmc-toast-btn { appearance: none; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); border-radius: 6px; padding: 3px 10px; font-size: 12px; cursor: pointer; line-height: 20px; }
+ .dmmc-toast-btn:hover { border-color: var(--dsw-alias-brand-primary); }
+ .dmmc-toast-badge { display: inline-flex; align-items: center; border-radius: 999px; padding: 0 7px; font-size: 11px; line-height: 18px; border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+`
+
+function UpdateNoticeOverlay({ t }) {
+  // hooks: 0 state ({ notice, enabled })
+  const [state, setState] = useState(() => ({ notice: updateNoticeBus.notice, enabled: updateNoticeBus.enabled }))
+  useEffect(() => updateNoticeBus.subscribe(setState), [])
   useEffect(() => {
-    setIncludeCredentials(eff.includeCredentials === true)
-    setExtraIncludes(eff.extraIncludes || '')
-    setExtraExcludes(eff.extraExcludes || '')
-  }, [eff.includeCredentials, eff.extraIncludes, eff.extraExcludes])
-  const listEl = list && h('div', { className: 'dmmc-col' },
-    h('p', { className: 'dmmc-desc' }, `${list.total} ${t('files')} · ${fmtBytes(list.bytes)}${list.skipped && list.skipped.length ? ` · ${t('skippedFiles')} ${list.skipped.length}` : ''}`),
-    h('div', { className: 'dmmc-files' },
-      list.files.map((f) => h('div', { key: f.path, className: 'dmmc-row', style: { padding: '2px 0' } },
-        h('span', { className: 'dmmc-mono', style: { flex: 1 } }, f.path),
-        h('span', { className: 'dmmc-desc' }, fmtBytes(f.size))))))
-  return h(Card, { title: t('scope') },
-    h('label', { className: 'dmmc-check' },
-      h('input', { type: 'checkbox', checked: includeCredentials, onChange: (e) => setIncludeCredentials(e.target.checked) }),
-      h('span', null, t('includeCred'))),
-    includeCredentials && h(Note, { tone: 'warn' }, t('includeCredWarn')),
-    h('label', null, t('extraIncludes')),
-    h('textarea', { className: 'dmmc-textarea', value: extraIncludes, placeholder: 'pet.json\nwsl-workspaces.json', onChange: (e) => setExtraIncludes(e.target.value) }),
-    h('label', null, t('extraExcludes')),
-    h('textarea', { className: 'dmmc-textarea', value: extraExcludes, onChange: (e) => setExtraExcludes(e.target.value) }),
-    h('div', { className: 'dmmc-row' },
-      h(Btn, { primary: true, busy: busy === 'save-scope', disabled: !!busy, onClick: async () => {
-        const r = await run('save-scope', () => api.put('/settings', { includeCredentials, extraIncludes, extraExcludes }))
-        if (r && r.ok) setNotice({ kind: 'ok', text: t('saved') })
-      } }, t('saveScope')),
-      h(Btn, { disabled: !!busy, onClick: async () => {
-        if (list) { setList(null); return }
-        const r = await run('files', () => api.get('/files'))
-        if (r) setList(r)
-      } }, list ? t('hideFiles') : t('viewFiles'))),
-    listEl)
+    let alive = true
+    api.get('/status')
+      .then((s) => { if (alive) updateNoticeBus.sync(!!(s && s.settings && s.settings.notifyRemoteUpdate), s && s.updateNotice) })
+      .catch(() => { /* 启动期接口暂不可用时静默忽略 */ })
+    return () => { alive = false }
+  }, [])
+  useEffect(() => {
+    if (!state.enabled || typeof EventSource !== 'function') return
+    let es
+    try { es = new EventSource(API + '/events') } catch { return }
+    const onNotice = (e) => {
+      try {
+        const msg = JSON.parse(e.data)
+        updateNoticeBus.setNotice(msg && msg.notice ? msg.notice : null)
+      } catch { /* ignore */ }
+    }
+    es.addEventListener('update-notice', onNotice)
+    return () => { es.removeEventListener('update-notice', onNotice); es.close() }
+  }, [state.enabled])
+
+  const n = state.enabled ? state.notice : null
+  if (!n) return null
+  const dismiss = () => {
+    updateNoticeBus.setNotice(null)
+    void api.post('/update-notice/dismiss', { repo: n.repo, branch: n.branch, commit: n.commit }).catch(() => {})
+  }
+  return h('div', { className: 'dmmc-toast', role: 'status', 'aria-live': 'polite', 'data-window-drag-exclude': '' },
+    h('style', null, OVERLAY_STYLE),
+    h('div', { className: 'dmmc-toast-head' },
+      h('span', { className: 'dmmc-toast-title' }, t('remoteUpdateTitle')),
+      h('span', { className: 'dmmc-toast-badge' }, n.branch)),
+    h('div', { className: 'dmmc-toast-body' }, t('remoteUpdateBody', { branch: n.branch, commit: String(n.commit || '').slice(0, 7), n: n.total || 0 })),
+    h('div', { className: 'dmmc-toast-actions' },
+      h('button', { type: 'button', className: 'dmmc-toast-btn', onClick: dismiss }, t('dismiss'))))
 }
 
 // ── 注册 ───────────────────────────────────────────────────────────────────
@@ -1852,7 +2263,10 @@ function ScopeCard({ t, eff, busy, run, setNotice }) {
 module.exports = {
   inject: ['slots'],
   // 仅供离线渲染测试使用（test/client-render.test.mjs）；运行时由 apply 注册槽位
-  __components: { outcomeText, SettingsPage, Overview, SyncCard, UrlSync, GithubConfig, GithubLogin, RepoRow, GatePanel, ScenarioSection, BackupCard, ImportCard, PlanList, ScopeCard, SyncBadge, RefreshPolicy },
+  __components: { outcomeText, SettingsPage, Overview, SyncCard, DeviceTransferCard, UrlSync, GithubConfig, GithubLogin, RepoRow, GatePanel, BranchSection, PlanList, SyncBadge, RefreshPolicy, UpdateNoticeOverlay },
+  __updateNoticeBus: updateNoticeBus,
+  /** 测试用：替换「跳转到合并会话」的实现（运行时由 apply 接上宿主服务）。 */
+  __setOpenSessionImpl: (impl) => { openSessionImpl = typeof impl === 'function' ? impl : async () => false },
   apply(ctx) {
     let t = (key, vars) => {
       let out = ZH[key] ?? key
@@ -1860,17 +2274,25 @@ module.exports = {
       return out
     }
     try {
-      if (ctx.locale && typeof ctx.locale.register === 'function') {
-        ctx.locale.register(NS, 'zh', ZH)
-        ctx.locale.register(NS, 'en', EN)
-        const bound = typeof ctx.locale.bind === 'function' ? ctx.locale.bind(NS) : null
+      const locale = ctx.locale || (typeof ctx.get === 'function' ? ctx.get('locale') : null)
+      if (locale && typeof locale.register === 'function') {
+        const disposeZh = locale.register(NS, 'zh', ZH)
+        const disposeEn = locale.register(NS, 'en', EN)
+        const prevTGlobal = tGlobal
+        const bound = typeof locale.bind === 'function' ? locale.bind(NS) : null
         if (bound) {
           t = (key, vars) => {
             let out = bound(key) || key
             if (vars) for (const [k, v] of Object.entries(vars)) out = out.split('{' + k + '}').join(String(v))
             return out
           }
+          tGlobal = t
         }
+        ctx.effect(() => () => {
+          if (typeof disposeZh === 'function') disposeZh()
+          if (typeof disposeEn === 'function') disposeEn()
+          tGlobal = prevTGlobal
+        }, 'dsh-mm-config: locale')
       }
     } catch (e) { try { console.error('[dsh-mm-config] locale init:', e) } catch { /* ignore */ } }
     ctx.effect(() => {
@@ -1882,8 +2304,8 @@ module.exports = {
           locale: NS,
           label: () => t('title'),
           inject: () => ({}),
-        }, function DshMmConfigSettingsSection() {
-          return h(SettingsPage, { t })
+        }, function DshMmConfigSettingsSection(props) {
+          return h(SettingsPage, { t, close: props && props.close })
         }))
       } catch (e) {
         ;(globalThis.__dmmcErrors = globalThis.__dmmcErrors || []).push('settings:' + (e && e.message))
@@ -1899,12 +2321,54 @@ module.exports = {
           order: 96,
           label: () => t('title'),
           inject: () => ({}),
-        }, function DshMmConfigSettingsIcon() {
-          return h('svg', { viewBox: '0 0 36 36', width: 16, height: 16, 'aria-hidden': true },
+        }, function DshMmConfigSettingsIcon(props) {
+          const sz = (props && props.size) || 16
+          return h('svg', { viewBox: '0 0 36 36', width: sz, height: sz, 'aria-hidden': true },
             h('path', { fill: 'currentColor', d: 'M10.2 22.4h13.6a4.6 4.6 0 0 0 .9-9.1 7.2 7.2 0 0 0-13.9-2.1 5.2 5.2 0 0 0-.6 11.2z', opacity: 0.9 }),
             h('circle', { cx: 24.5, cy: 24.5, r: 4.6, fill: 'none', stroke: 'currentColor', strokeWidth: 2.2 }))
         }))
       } catch { /* 图标槽位缺席不影响主页面 */ }
     }, 'dsh-mm-config: settings icon')
+    // 全局浮层提醒：开启「更新提醒」且后台 / 手动刷新检测到远端有新提交时，在任意页面弹出提醒
+    ctx.effect(() => {
+      try {
+        return ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          name: 'shell.overlay',
+          id: 'dsh-mm-config.update-notice',
+          order: 96,
+          label: () => t('title'),
+          inject: () => ({}),
+        }, function DshMmConfigUpdateOverlay() {
+          return h(UpdateNoticeOverlay, { t })
+        }))
+      } catch { /* 浮层槽位缺席不影响主页面 */ }
+    }, 'dsh-mm-config: update overlay')
+
+    // 智能合并创建的会话：接上宿主的 uiWorkspace 服务来跳转（可选服务：拿不到就不跳，会话仍在侧栏「未分组」里）
+    openSessionImpl = async (sessionId) => {
+      const get = (name) => (typeof ctx.get === 'function' ? ctx.get(name) : null)
+      const ui = get('uiWorkspace')
+      if (!ui || typeof ui.openSession !== 'function') return false
+      const sessions = get('sessions')
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+      for (let attempt = 0; attempt < 6; attempt++) {
+        try {
+          ui.openSession(sessionId)
+          return true
+        } catch (e) {
+          if (!/unknown session/i.test(String(e && e.message || e))) throw e
+        }
+        // 会话刚创建：客户端列表可能还没收到它的加入通知（通知与 HTTP 响应谁先到没有保证）——
+        // 先拉一次会话列表，之后每隔一会儿重试，等通知落地
+        if (attempt === 0 && sessions) {
+          const refresh = typeof sessions.refresh === 'function' ? sessions.refresh
+            : typeof sessions.refreshList === 'function' ? sessions.refreshList : null
+          if (refresh) await refresh.call(sessions).catch(() => {})
+        } else {
+          await sleep(200)
+        }
+      }
+      return false
+    }
   },
 }

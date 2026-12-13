@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const G = require('../src/git.js')
 const O = require('../src/oauth.js')
-const S = require('../src/scenario.js')
+const B = require('../src/branch.js')
 const APP = require('../src/github-app.js')
 
 // ── fetch mock ─────────────────────────────────────────────────────────────
@@ -49,39 +49,38 @@ test('authEnv：token 只进 env（askpass），无 token 时无 env', () => {
   assert.equal(G.authEnvFor('', 'oauth2'), undefined)
 })
 
-// ── scenario ───────────────────────────────────────────────────────────────
+// ── branch ─────────────────────────────────────────────────────────────────
 
-test('scenario：场景 ↔ 分支映射（main 默认，其它 release/<name>）', () => {
-  assert.equal(S.branchForScenario('main'), 'main')
-  assert.equal(S.branchForScenario(''), 'main')
-  assert.equal(S.branchForScenario(' work '), 'release/work')
-  assert.equal(S.scenarioOfBranch('main'), 'main')
-  assert.equal(S.scenarioOfBranch('release/work'), 'work')
-  assert.equal(S.scenarioOfBranch('dev'), null, '非场景体系的分支不映射')
-  assert.equal(S.scenarioOfBranch('release/release/x'), null, '嵌套前缀拒绝')
+test('branch：名称校验遵循 git 分支限制（支持多段如 release/work）', () => {
+  assert.equal(B.validateBranchName('main'), null)
+  assert.equal(B.validateBranchName('work-1.0'), null)
+  assert.equal(B.validateBranchName('Feature_X'), null)
+  assert.equal(B.validateBranchName('release/work'), null)
+  assert.equal(B.validateBranchName('feat/v1.2'), null)
+  assert.match(B.validateBranchName(''), /不能为空/)
+  assert.match(B.validateBranchName('-x'), /只允许/)
+  assert.match(B.validateBranchName('a/-b'), /只允许/)
+  assert.match(B.validateBranchName('/a'), /开头或结尾/)
+  assert.match(B.validateBranchName('a/'), /开头或结尾/)
+  assert.match(B.validateBranchName('a//b'), /连续/)
+  assert.match(B.validateBranchName('a..b'), /\.\./)
+  assert.match(B.validateBranchName('a@{b'), /@\{/)
+  assert.match(B.validateBranchName('a.lock'), /lock/)
+  assert.match(B.validateBranchName('a.lock/b'), /lock/)
+  assert.match(B.validateBranchName('123'), /全是数字/)
+  assert.match(B.validateBranchName('a'.repeat(101)), /100/)
 })
 
-test('scenario：名称校验遵循 git 分支限制', () => {
-  assert.equal(S.validateScenarioName('work-1.0'), null)
-  assert.equal(S.validateScenarioName('Feature_X'), null)
-  assert.match(S.validateScenarioName(''), /不能为空/)
-  assert.match(S.validateScenarioName('main'), /默认场景/)
-  assert.match(S.validateScenarioName('-x'), /只允许/)
-  assert.match(S.validateScenarioName('a/b'), /只允许/)
-  assert.match(S.validateScenarioName('a..b'), /\.\./)
-  assert.match(S.validateScenarioName('a.lock'), /lock/)
-  assert.match(S.validateScenarioName('123'), /全是数字/)
-  assert.match(S.validateScenarioName('a'.repeat(65)), /1-64/)
-})
-
-test('scenario：由远端分支生成列表（恒含 main，标注当前与远端存在性）', () => {
-  const list = S.listScenariosFromBranches(['main', 'release/b', 'dev', 'release/a'], 'b')
-  assert.deepEqual(list.map((s) => s.name), ['main', 'a', 'b'])
-  assert.deepEqual(list.map((s) => s.current), [false, false, true])
-  assert.deepEqual(list.map((s) => s.hasRemote), [true, true, true])
-  // 本地记录的场景远端还没有（尚未推送）也要列出
-  const fresh = S.listScenariosFromBranches([], 'work')
-  assert.deepEqual(fresh.map((s) => [s.name, s.hasRemote]), [['main', false], ['work', false]])
+test('branch：由远端分支直接生成列表（保留全部分支，main 在前，标注当前与远端存在性）', () => {
+  const list = B.listBranches(['main', 'release/b', 'dev', 'work'], 'dev')
+  assert.deepEqual(list.map((b) => b.name), ['main', 'dev', 'release/b', 'work'])
+  assert.deepEqual(list.map((b) => b.current), [false, true, false, false])
+  assert.deepEqual(list.map((b) => b.hasRemote), [true, true, true, true])
+  // 本地选中的分支远端还没有（尚未推送）也要列出
+  const fresh = B.listBranches(['main'], 'work')
+  assert.deepEqual(fresh.map((b) => [b.name, b.current, b.hasRemote]), [['main', false, true], ['work', true, false]])
+  const empty = B.listBranches([], '')
+  assert.deepEqual(empty.map((b) => [b.name, b.current, b.hasRemote]), [['main', true, false]])
 })
 
 // ── oauth：Device Flow ─────────────────────────────────────────────────────

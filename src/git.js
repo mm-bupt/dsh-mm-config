@@ -6,20 +6,15 @@
  *    GIT_ASKPASS 环境变量注入（askpass 脚本从 DSH_MMC_TOKEN / DSH_MMC_USER 读）。
  *  - Windows 下给 git 子进程注入 MSYS_NO_PATHCONV=1 / MSYS2_ARG_CONV_EXCL='*'
  *    （仅子进程，不写全局环境）。
- *  - 仓库布局：场景分支的 config/ 目录就是这份配置本身（config/<相对 .dsh 路径> +
+ *  - 仓库布局：分支的 config/ 目录就是这份配置本身（config/<相对 .dsh 路径> +
  *    config/manifest.json），多台设备同步同一份；仓库里的其它内容不受影响。
- *  - 应用场景 ↔ 分支：默认场景 main ↔ main，其它场景 ↔ release/<场景名>
- *    （映射规则见 scenario.js；本模块只做通用 git 操作）。
+ *  - 分支校验与列举规则见 branch.js；本模块只做通用 git 操作。
  */
 
 'use strict'
 
 const fsSync = require('node:fs')
 const fsP = require('node:fs/promises')
-const net = require('node:net')
-const dnsLookup = require('node:dns').promises.lookup
-const https = require('node:https')
-const http = require('node:http')
 const { execFile } = require('node:child_process')
 const { join, resolve, sep } = require('node:path')
 const { dshHome, dataDir, sha1 } = require('./files.js')
@@ -33,128 +28,6 @@ const PUSH_TIMEOUT_MS = 120 * 1000
 const CLONE_TIMEOUT_MS = 180 * 1000
 /** 传输停滞判定：连续 20 秒速率低于 1 KB/s 视为卡死（对 KB 级的配置仓库不会误判）。 */
 const NET_TUNING_ARGS = ['-c', 'http.lowSpeedLimit=1000', '-c', 'http.lowSpeedTime=20']
-
-/**
- * TCP 连通性预检 + 给 git 固定可达地址。git(libcurl) 没有连接超时，黑洞网络下 fetch 会一直挂到系统 SYN 重试
- * 结束（Linux 默认约 2 分钟）。国内网络对 github.com 常按 IP 丢包，而 DNS 轮转出的地址有的通有的不通——
- * 所以：把解析出的全部地址逐个试连（最多 3 个，每个 4 秒），探通的那个用 http.curloptResolve 固定给随后的
- * git 命令（否则 git 自己再解析一次可能又选到坏 IP）。结果缓存：成功 60 秒，失败只 10 秒（别让一次坏运气
- * 把之后一分钟内的操作全拦下）。
- */
-const NET_PROBE_ATTEMPTS = 3
-const NET_PROBE_TIMEOUT_MS = 4000
-const NET_PROBE_POSITIVE_TTL_MS = 60000
-const NET_PROBE_NEGATIVE_TTL_MS = 10000
-const netProbeCache = new Map() // host:port → { address|null, at }
-/** 预检探通的地址：{ key: 'host:port', address }；gitExec 以 http.curloptResolve 固定使用（仅影响 http(s) 传输）。 */
-let netPin = null
-
-function netTargetOf(url) {
-  try {
-    const u = new URL(String(url || '').trim())
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
-    return { host: u.hostname.replace(/^\[|\]$/g, ''), port: Number(u.port) || (u.protocol === 'https:' ? 443 : 80), secure: u.protocol === 'https:' }
-  } catch { return null }
-}
-
-function tcpConnect(address, port, timeoutMs) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ host: address, port })
-    let done = false
-    const finish = (ok) => { if (done) return; done = true; socket.destroy(); resolve(ok) }
-    socket.setTimeout(timeoutMs, () => finish(false))
-    socket.once('connect', () => finish(true))
-    socket.once('error', () => finish(false))
-  })
-}
-
-/**
- * 对指定地址发一次真实 HTTP(S) 请求（SNI / Host 用主机名）：收到任意 HTTP 响应才算通——TCP 通但数据被丢的
- * 地址要排除。这里不校验证书（只为判断数据通路；真正的证书校验由随后的 git 自己做）。
- */
-function httpProbe(address, target, timeoutMs) {
-  return new Promise((resolve) => {
-    let done = false
-    const finish = (ok) => { if (done) return; done = true; try { req.destroy() } catch { /* ignore */ } resolve(ok) }
-    const req = (target.secure ? https : http).request({
-      host: address, port: target.port, servername: target.secure ? target.host : undefined, rejectUnauthorized: false,
-      method: 'HEAD', path: '/', agent: false, timeout: timeoutMs,
-      headers: { host: `${target.host}:${target.port}`, 'user-agent': 'dsh-mm-config' },
-    }, (res) => { res.resume(); finish(true) })
-    req.on('timeout', () => finish(false))
-    req.on('error', () => finish(false))
-    req.end()
-  })
-}
-
-/** 解析出的全部地址逐个试：先 TCP 再真实 HTTP(S)；返回第一个可用地址，都不通返回 null。 */
-async function probeHost(host, port, secure) {
-  let addrs = []
-  try { addrs = (await dnsLookup(host, { all: true })).map((a) => a.address) } catch { addrs = [] }
-  if (addrs.length === 0) addrs = [host]
-  const target = { host, port, secure }
-  for (const address of [...new Set(addrs)].slice(0, NET_PROBE_ATTEMPTS)) {
-    if (!(await tcpConnect(address, port, NET_PROBE_TIMEOUT_MS))) continue
-    if (await httpProbe(address, target, NET_PROBE_TIMEOUT_MS)) return address
-  }
-  return null
-}
-
-/** 作废某远端的预检缓存（git 传输阶段卡死后让下一次预检重新找可用地址）。 */
-function invalidateNetProbe(url) {
-  const target = netTargetOf(url)
-  if (target) netProbeCache.delete(`${target.host}:${target.port}`)
-  netPin = null
-}
-
-/**
- * 远端可达性预检（仅 http(s) 远端；file:// 跳过），并为随后的 git 命令固定探通的地址。
- * @throws {Error} 所有候选地址都连不上时抛出 code=REMOTE_UNREACHABLE、status=502 的错误（附可操作的提示）。
- */
-/** git 是否会走代理（环境变量或 git 配置的 http.proxy）：走代理时连通性由代理负责，预检与固定地址都没有意义。 */
-let gitProxyCache = { at: 0, url: '', value: false }
-async function gitUsesProxy(url) {
-  const env = process.env
-  if (env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || env.http_proxy || env.HTTP_PROXY) return true
-  if (Date.now() - gitProxyCache.at < NET_PROBE_POSITIVE_TTL_MS && gitProxyCache.url === url) return gitProxyCache.value
-  let value = false
-  try { value = !!(await new Promise((resolve) => {
-    execFile('git', ['config', '--get-urlmatch', 'http.proxy', url], { timeout: 5000 }, (e, out) => resolve(e ? '' : String(out).trim()))
-  })) } catch { value = false }
-  gitProxyCache = { at: Date.now(), url, value }
-  return value
-}
-
-async function assertRemoteReachable(url) {
-  netPin = null
-  if (await gitUsesProxy(url)) return // 走代理：连通性由代理负责，不直连预检也不固定地址
-  const target = netTargetOf(url)
-  if (!target) return
-  const key = `${target.host}:${target.port}`
-  const cached = netProbeCache.get(key)
-  let address = null
-  if (cached && Date.now() - cached.at < (cached.address ? NET_PROBE_POSITIVE_TTL_MS : NET_PROBE_NEGATIVE_TTL_MS)) {
-    address = cached.address
-  } else {
-    address = await probeHost(target.host, target.port, target.secure)
-    netProbeCache.set(key, { address, at: Date.now() })
-  }
-  if (address) { netPin = { key, address }; return }
-  const err = new Error(
-    `无法连接 ${key}（已尝试 ${NET_PROBE_ATTEMPTS} 个地址）。git 同步直连该地址，与仓库列表用的 API 不是同一个地址；`
-    + '请检查网络，或为 git 配置代理后重试，例如：git config --global http.proxy http://127.0.0.1:<端口>',
-  )
-  err.status = 502
-  err.code = 'REMOTE_UNREACHABLE'
-  throw err
-}
-
-/** gitExec 用：预检探通的地址 → `-c http.curloptResolve=host:port:addr`。 */
-function netPinArgs() {
-  if (!netPin) return []
-  const address = netPin.address.includes(':') ? `[${netPin.address}]` : netPin.address
-  return ['-c', `http.curloptResolve=${netPin.key}:${address}`]
-}
 
 const ASKPASS_SH = [
   '#!/bin/sh',
@@ -188,23 +61,24 @@ function msysPathConvEnv() {
  * 执行 git。命令行前面统一追加 HTTP 停滞判定（见 NET_TUNING_ARGS）；authEnv 由本插件托管令牌时再追加
  * `-c credential.helper=` 清空 helper 列表：git 取凭据时 helper 优先于 GIT_ASKPASS，否则宿主凭据库（osxkeychain / manager / store）里
  * 之前存下的旧令牌会被优先用上，续期形同虚设；清空后本次令牌也不会被写进用户的凭据库。
+ * extraEnv：仅本次子进程追加的环境变量（如导出目录树用的 GIT_INDEX_FILE），不写全局环境。
  */
-function gitExec(binary, args, cwd, authEnv, timeoutMs) {
+function gitExec(binary, args, cwd, authEnv, timeoutMs, extraEnv) {
   return new Promise((fulfil, reject) => {
     // -c 选项只对 git 有意义（测试与非 git 可执行文件不追加）
     const isGit = /(^|[\\/])git(\.exe)?$/i.test(String(binary))
-    const argv = isGit ? [...NET_TUNING_ARGS, ...netPinArgs(), ...(authEnv ? ['-c', 'credential.helper='] : []), ...args] : args
+    const argv = isGit ? [...NET_TUNING_ARGS, ...(authEnv ? ['-c', 'credential.helper='] : []), ...args] : args
     const opts = {
       cwd,
       timeout: timeoutMs || 10 * 60 * 1000,
       maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, ...(msysPathConvEnv() || {}), ...(authEnv || {}) },
+      env: { ...process.env, ...(msysPathConvEnv() || {}), ...(authEnv || {}), ...(extraEnv || {}) },
     }
     execFile(binary, argv, opts, (error, stdout, stderr) => {
       if (error) {
         const tail = String(stderr || error.message || '').split(/\r?\n/).filter(Boolean).slice(-3).join(' ')
         if (error.killed || error.signal) {
-          // execFile 超时中止（libcurl 连接阶段没有超时，黑洞网络下会一直等到这里）：归类为网络故障，上层换地址重试
+          // execFile 超时中止（libcurl 连接阶段没有超时，黑洞网络下会一直等到这里）：归类为网络故障，上层明确报错
           const err = new Error(`git ${args[0]}: 超时中止（${Math.round((timeoutMs || 10 * 60 * 1000) / 1000)} 秒内未完成）`)
           err.code = 'GIT_TIMEOUT'
           reject(err)
@@ -322,21 +196,38 @@ async function ensureRepo({ binary, dir, url, branch, authEnv }) {
   return { cloned: false, fetched }
 }
 
-/** 提交并推送；返回 { pushed, noChanges, commit } 。推不动时先合再推一次。 */
-async function commitAndPush({ binary, dir, branch, authEnv, message }) {
+/**
+ * 提交当前工作树里的改动；无改动时返回 noChanges。不推送。
+ * dates：可选的 ISO 时间，同时作为作者 / 提交者时间——内容、说明、父提交、时间都相同时得到的是同一个提交
+ * （智能合并用它保证「同步」推上去的就是「应用」时让用户看过的那个提交）。
+ */
+async function commitChanges({ binary, dir, branch, message, dates }) {
   await gitExec(binary, ['add', '-A'], dir)
   const status = await gitExec(binary, ['status', '--porcelain'], dir)
-  if (!status.trim()) return { pushed: false, noChanges: true }
-  await gitExec(binary, [...IDENTITY, 'commit', '-m', message], dir)
+  if (!status.trim()) return { committed: false, noChanges: true }
+  const env = dates ? { GIT_AUTHOR_DATE: dates, GIT_COMMITTER_DATE: dates } : undefined
+  await gitExec(binary, [...IDENTITY, 'commit', '-m', message], dir, undefined, undefined, env)
   const commit = (await gitExec(binary, ['rev-parse', '--short', 'HEAD'], dir)).trim()
+  return { committed: true, noChanges: false, commit }
+}
+
+/** 推送当前分支；非快进（别的机器推过）时先合并（-X ours，本机优先；实例目录互不相交，正常无冲突）再推。 */
+async function pushBranch({ binary, dir, branch, authEnv }) {
   try {
     await gitExec(binary, ['push', '-u', 'origin', branch], dir, authEnv, PUSH_TIMEOUT_MS)
   } catch (first) {
-    // 非快进（别的机器推过）：合并（-X ours，本机优先；实例目录互不相交，正常无冲突）再推
     await gitExec(binary, [...IDENTITY, 'pull', '--no-edit', '--no-rebase', '-X', 'ours', 'origin', branch], dir, authEnv, PUSH_TIMEOUT_MS)
     await gitExec(binary, ['push', '-u', 'origin', branch], dir, authEnv, PUSH_TIMEOUT_MS)
   }
-  return { pushed: true, commit }
+  return { pushed: true }
+}
+
+/** 提交并推送；返回 { pushed, noChanges, commit } 。推不动时先合再推一次。 */
+async function commitAndPush({ binary, dir, branch, authEnv, message }) {
+  const c = await commitChanges({ binary, dir, branch, message })
+  if (c.noChanges) return { pushed: false, noChanges: true }
+  await pushBranch({ binary, dir, branch, authEnv })
+  return { pushed: true, commit: c.commit }
 }
 
 /** 拉取并对齐镜像到远端分支（镜像目录是私有副本，reset --hard 安全）。 */
@@ -422,7 +313,7 @@ async function hasHead(binary, dir) {
 }
 
 /**
- * 基于源分支创建新分支并推送（用于新建场景：默认继承当前场景的配置）。
+ * 基于源分支创建新分支并推送（用于新建分支：默认基于当前分支）。
  *  - 源分支远端存在：以 origin/<from> 为起点；否则以当前 HEAD 为起点（远端还没有该分支 / 空仓库）。
  *  - 空仓库（本地无提交）无法推送空分支，返回 empty:true，等首次 push 时自然创建。
  * @returns {{pushed: boolean, empty: boolean, fromRemote: boolean}}
@@ -449,6 +340,114 @@ async function createBranchFrom({ binary, dir, from, to, authEnv }) {
   return { pushed: true, empty: false, fromRemote }
 }
 
+// ── 同步版本标签 ────────────────────────────────────────────────────────────
+// 本机配置每次同步成功（本机 == 某个云端提交的 config/）都在该提交上打一个标签并推送：
+//   dsh-mm-config/<分支 slug>/v<UTC 时间 YYYYMMDD-HHMMSS>      如 dsh-mm-config/main/v20261211-143920
+// 标签是仓库全局的 ref（不属于某个分支），所以名字里带分支；时间戳保证多设备并发也不会撞名。
+// 有了它就能用 git 直接查版本：git tag -l 'dsh-mm-config/main/*'、
+// git diff dsh-mm-config/main/vA dsh-mm-config/main/vB、git describe --tags --match 'dsh-mm-config/main/*'。
+
+const TAG_PREFIX = 'dsh-mm-config'
+
+/** 分支名 → 标签名里可用的 slug（release/work → release-work；其余字符折成 -，不能以 . 开头 / 以 .lock 结尾）。 */
+function tagSlugOf(branch) {
+  return String(branch || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^[.-]+|[.-]+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .replace(/\.lock$/i, 'lock')
+    .slice(0, 80) || 'branch'
+}
+
+/** 某分支的标签命名空间：dsh-mm-config/<slug>。 */
+function tagNamespace(branch) { return `${TAG_PREFIX}/${tagSlugOf(branch)}` }
+
+/** 新标签名：命名空间 + v + UTC 时间戳（秒级）。 */
+function newTagName(branch, at = new Date()) {
+  const p = (n) => String(n).padStart(2, '0')
+  const stamp = `${at.getUTCFullYear()}${p(at.getUTCMonth() + 1)}${p(at.getUTCDate())}-${p(at.getUTCHours())}${p(at.getUTCMinutes())}${p(at.getUTCSeconds())}`
+  return `${tagNamespace(branch)}/v${stamp}`
+}
+
+/**
+ * 远端上某分支命名空间下的同步标签 → [{ name, commit }]（按名字排序）。
+ * 带注解的标签 ls-remote 会多给一行 `<ref>^{}`（标签指向的提交），以它为准；轻量标签用 ref 行的哈希。
+ */
+async function remoteTags({ binary, url, authEnv, branch }) {
+  const ns = tagNamespace(branch)
+  const out = await gitExec(binary, ['ls-remote', '--tags', url, `refs/tags/${ns}/*`], undefined, authEnv, 60000)
+  const direct = new Map()
+  const peeled = new Map()
+  for (const line of out.split(/\r?\n/)) {
+    const m = line.match(/^([0-9a-f]{40,})\s+refs\/tags\/(\S+?)(\^\{\})?$/)
+    if (!m) continue
+    if (m[3]) peeled.set(m[2], m[1])
+    else direct.set(m[2], m[1])
+  }
+  return [...new Set([...direct.keys(), ...peeled.keys()])].sort().map((name) => ({ name, commit: peeled.get(name) || direct.get(name) }))
+}
+
+/** 本地镜像仓库里指向某个提交的同步标签名（某分支命名空间），按名字排序。 */
+async function localTagsAt({ binary, dir, branch, commit }) {
+  let out = ''
+  try { out = await gitExec(binary, ['tag', '--list', `${tagNamespace(branch)}/*`, '--points-at', commit], dir, undefined, 30000) } catch { return [] }
+  return out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean).sort()
+}
+
+/** 在 commit 上创建带注解的标签（git tag -n 可看到说明）。 */
+async function createTag({ binary, dir, name, commit, message }) {
+  await gitExec(binary, [...IDENTITY, 'tag', '-a', name, '-m', message, commit], dir)
+}
+
+/** 把一个标签推到远端。 */
+async function pushTag({ binary, dir, name, authEnv }) {
+  await gitExec(binary, ['push', 'origin', `refs/tags/${name}`], dir, authEnv, PUSH_TIMEOUT_MS)
+}
+
+async function deleteTag({ binary, dir, name }) {
+  await gitExec(binary, ['tag', '-d', name], dir).catch(() => {})
+}
+
+// ── 历史导出（合并基准）────────────────────────────────────────────────────
+
+/** ancestor 是否在 commit 的历史里（对象缺失 / 不是祖先都返回 false）。 */
+async function isAncestor({ binary, dir, ancestor, commit }) {
+  if (!/^[0-9a-f]{7,40}$/.test(String(ancestor || '')) || !/^[\w./-]+$/.test(String(commit || ''))) return false
+  try { await gitExec(binary, ['merge-base', '--is-ancestor', ancestor, commit], dir, undefined, 30000); return true } catch { return false }
+}
+
+/**
+ * 把某个 tree-ish（如 <commit>:config）里的全部文件导出到 destDir：不检出整个仓库、不碰镜像的工作区与当前索引——
+ * 用仓库外的临时索引文件 read-tree，再 checkout-index --prefix 写出。indexFile 放在 destDir 之外，用完即删。
+ * @returns 导出的文件数
+ */
+async function exportTree({ binary, dir, treeIsh, destDir, indexFile }) {
+  await fsP.mkdir(destDir, { recursive: true })
+  const env = { GIT_INDEX_FILE: indexFile }
+  const prefix = resolve(destDir).replace(/\\/g, '/') + '/'
+  try {
+    await gitExec(binary, ['read-tree', treeIsh], dir, undefined, 60000, env)
+    await gitExec(binary, ['checkout-index', '-a', '-f', `--prefix=${prefix}`], dir, undefined, 60000, env)
+  } finally { await fsP.rm(indexFile, { force: true }).catch(() => {}) }
+  return countFiles(destDir)
+}
+
+function countFiles(root) {
+  let n = 0
+  const walk = (abs, depth) => {
+    if (depth > 8) return
+    let entries
+    try { entries = fsSync.readdirSync(abs, { withFileTypes: true }) } catch { return }
+    for (const ent of entries) {
+      if (ent.isDirectory()) walk(join(abs, ent.name), depth + 1)
+      else if (ent.isFile()) n++
+    }
+  }
+  walk(root, 0)
+  return n
+}
+
 module.exports = {
   ASKPASS_SH,
   askpassPath,
@@ -456,9 +455,6 @@ module.exports = {
   msysPathConvEnv,
   gitExec,
   gitAvailable,
-  assertRemoteReachable,
-  invalidateNetProbe,
-  netTargetOf,
   authEnvFor,
   gitUsernameForUrl,
   hostOf,
@@ -469,6 +465,8 @@ module.exports = {
   hasRef,
   hasHead,
   ensureRepo,
+  commitChanges,
+  pushBranch,
   commitAndPush,
   fetchAndReset,
   configRoot,
@@ -476,4 +474,15 @@ module.exports = {
   testRemote,
   remoteBranches,
   createBranchFrom,
+  TAG_PREFIX,
+  tagSlugOf,
+  tagNamespace,
+  newTagName,
+  remoteTags,
+  localTagsAt,
+  createTag,
+  pushTag,
+  deleteTag,
+  isAncestor,
+  exportTree,
 }

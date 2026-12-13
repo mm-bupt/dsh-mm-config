@@ -267,7 +267,7 @@ test('插件：Gitee 登录走回环回调（未填 Secret 时拒绝；填后 be
   const creds = fakeCreds()
   const h = makeCtx(creds)
   process.env.DSH_HOME = home
-  plugin.apply(h.ctx, { config: {} })
+  plugin.apply(h.ctx, { config: { giteeAuthMode: 'direct' } })
   t.after(() => { h.dispose(); if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome; rmSync(home, { recursive: true, force: true }) })
 
   // 内置 Client ID（插件作者的 Gitee 应用），Secret 未配置
@@ -342,7 +342,7 @@ test('插件：浏览器到不了回环地址时手动完成 Gitee 登录——P
   process.env.DSH_HOME = home
   const creds = fakeCreds()
   const h = makeCtx(creds)
-  plugin.apply(h.ctx, { config: {} })
+  plugin.apply(h.ctx, { config: { giteeAuthMode: 'direct' } })
   t.after(() => { h.dispose(); if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome; rmSync(home, { recursive: true, force: true }) })
 
   // 没有进行中的登录
@@ -391,4 +391,238 @@ test('插件：浏览器到不了回环地址时手动完成 Gitee 登录——P
   assert.deepEqual([exchange.form.code, exchange.form.client_secret, exchange.form.redirect_uri], ['c-1', CLIENT_SECRET, 'http://127.0.0.1:53198/oauth/callback/gitee'])
   // 手动完成同样会关掉回环服务（端口释放）
   await assert.rejects(() => new Promise((resolve, reject) => http.get({ host: '127.0.0.1', port: 53198, path: '/', agent: false }, (res) => resolve(res)).on('error', reject)), /ECONNREFUSED/)
+})
+
+test('oauth：Gitee 中转单点登录（Connect Server）——Bearer Token 鉴权、start→poll 读后即焚、status 不泄露 pollToken、中转续期', async (t) => {
+  const BASE = 'https://connect.example.com'
+  const TOK = 'dmmc_secret_bearer_token'
+  const pollReplies = [
+    { status: 200, body: { status: 'pending' } },
+    { status: 200, body: { status: 'ok', access_token: 'gt-c1', refresh_token: 'gr-c1', expires_in: 86400, token_type: 'bearer', scope: 'user_info projects' } },
+  ]
+  const m = mockFetch(({ url, method, headers, json }) => {
+    if (url === BASE + '/api/client/verify') {
+      if (headers.authorization !== 'Bearer ' + TOK) return { status: 401, body: { ok: false, error: '鉴权 Token 无效或已被删除' } }
+      return { status: 200, body: { ok: true, tokenId: 'tok_1', tokenName: 'My Laptop', giteeConfigured: true, callbackUrl: BASE + '/oauth/gitee/callback', version: '0.1.0' } }
+    }
+    if (url === BASE + '/oauth/gitee/start' && method === 'POST') {
+      if (headers.authorization !== 'Bearer ' + TOK) return { status: 401, body: { error: 'unauthorized' } }
+      return { status: 200, body: { ok: true, authorizeUrl: BASE + '/oauth/gitee/login?id=lid-1', pollToken: 'pt-secret-999', expiresIn: 600, interval: 1 } }
+    }
+    if (url === BASE + '/oauth/gitee/poll' && method === 'POST') {
+      assert.equal(headers.authorization, 'Bearer ' + TOK)
+      assert.equal(json && json.pollToken, 'pt-secret-999')
+      return pollReplies.shift() || { status: 200, body: { status: 'expired' } }
+    }
+    if (url === BASE + '/oauth/gitee/refresh' && method === 'POST') {
+      if (headers.authorization !== 'Bearer ' + TOK) return { status: 401, body: { error: '鉴权 Token 无效或已被删除' } }
+      if (json && json.refresh_token === 'gr-c1') return { status: 200, body: { access_token: 'gt-c2', expires_in: 86400 } }
+      return { status: 400, body: { error: 'invalid_grant', error_description: 'refresh_token expired' } }
+    }
+    if (url === GITEE.API_BASE + '/user') {
+      assert.equal(headers.authorization, 'token gt-c1')
+      return { status: 200, body: { login: 'mm-gitee', name: 'MM Gitee', avatar_url: '' } }
+    }
+    return { status: 404, body: {} }
+  })
+  t.after(() => m.restore())
+
+  // 校验接口：有效 Token 通过；无效 Token 拒绝
+  const v = await O.verifyGiteeConnect({ connectUrl: BASE + '/', connectToken: TOK })
+  assert.deepEqual([v.ok, v.tokenName, v.giteeConfigured], [true, 'My Laptop', true])
+  await assert.rejects(() => O.verifyGiteeConnect({ connectUrl: BASE, connectToken: 'wrong' }), /鉴权 Token 无效/)
+
+  // 完整 start -> poll -> onToken
+  const saved = []
+  const flow = O.createGiteeConnectFlow({
+    connectUrl: () => BASE,
+    connectToken: async () => TOK,
+    onToken: async (p) => { saved.push(p) },
+  })
+  t.after(() => flow.close())
+  const started = await flow.begin()
+  assert.equal(started.phase, 'pending')
+  assert.equal(started.mode, 'connect')
+  assert.equal(started.authorizeUrl, BASE + '/oauth/gitee/login?id=lid-1')
+  assert.equal(JSON.stringify(flow.status()).includes('pt-secret-999'), false, 'status 不得暴露 pollToken')
+  assert.equal(JSON.stringify(flow.status()).includes(TOK), false, 'status 不得暴露 Bearer Token')
+  assert.equal(flow.resume().authorizeUrl, started.authorizeUrl)
+  assert.equal((await flow.begin()).already, true)
+
+  // 等待两轮轮询（1s + 1s）完成登录
+  const deadline = Date.now() + 5000
+  while (flow.status().phase === 'pending' && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  assert.equal(flow.status().phase, 'authorized')
+  assert.equal(saved.length, 1)
+  assert.deepEqual([saved[0].accessToken, saved[0].refreshToken, saved[0].provider, saved[0].authMode, saved[0].connectUrl, saved[0].user.login],
+    ['gt-c1', 'gr-c1', 'gitee', 'connect', BASE, 'mm-gitee'])
+  assert.equal(JSON.stringify(saved).includes(TOK), false, 'Bearer Token 不进 gitee-token payload')
+
+  // 中转续期：沿用旧 refreshToken；401 / invalid_grant 判定为 invalid
+  const r1 = await O.refreshGiteeViaConnect({ connectUrl: BASE, connectToken: TOK, refreshToken: 'gr-c1' })
+  assert.equal(r1.status, 'ok')
+  assert.deepEqual([r1.payload.accessToken, r1.payload.refreshToken], ['gt-c2', 'gr-c1'])
+  const rBadGrant = await O.refreshGiteeViaConnect({ connectUrl: BASE, connectToken: TOK, refreshToken: 'gr-dead' })
+  assert.equal(rBadGrant.status, 'invalid')
+  const rBadTok = await O.refreshGiteeViaConnect({ connectUrl: BASE, connectToken: 'revoked', refreshToken: 'gr-c1' })
+  assert.equal(rBadTok.status, 'invalid')
+})
+
+test('oauth：probeGiteeConnect 首次失败不立即判不可连，在超时窗口内重试，满超时后才返回「应用服务器不可连」', async (t) => {
+  let attempts = 0
+  const m = mockFetch(({ url }) => {
+    if (url === 'https://retry.test/healthz') {
+      attempts += 1
+      if (attempts === 1) throw new Error('ECONNREFUSED')
+      return { status: 200, body: { ok: true, version: '0.1.0' } }
+    }
+    if (url === 'https://down.test/healthz') {
+      attempts += 1
+      throw new Error('ECONNREFUSED')
+    }
+    return { status: 404, body: {} }
+  })
+  t.after(() => m.restore())
+
+  // 第 1 次失败、第 2 次连上 → 不报不可连，返回 reachable:true
+  const okRes = await O.probeGiteeConnect({ connectUrl: 'https://retry.test', timeoutMs: 300, retryDelayMs: 30 })
+  assert.equal(okRes.reachable, true)
+  assert.equal(okRes.error, null)
+  assert.equal(attempts, 2, '第 1 次失败后应重试并在第 2 次成功')
+
+  // 持续失败 → 重试至满超时窗口后才返回 reachable:false
+  attempts = 0
+  const t0 = Date.now()
+  const failRes = await O.probeGiteeConnect({ connectUrl: 'https://down.test', timeoutMs: 120, retryDelayMs: 30 })
+  const elapsed = Date.now() - t0
+  assert.deepEqual([failRes.reachable, failRes.error], [false, '应用服务器不可连'])
+  assert.ok(attempts >= 2, '超时窗口内应多次重试')
+  assert.ok(elapsed >= 100, `应等满超时窗口后再返回不可连，实际 ${elapsed}ms`)
+})
+
+test('插件：Gitee 默认走中转单点登录（connect）——保存 Token 存凭据库不回显、测试连接、单点登录与续期全程不接触 Client Secret', async (t) => {
+  const prevHome = process.env.DSH_HOME
+  const prevProbeTimeout = GITEE.CONNECT_PROBE_TIMEOUT_MS
+  GITEE.CONNECT_PROBE_TIMEOUT_MS = 100
+  const home = mkdtempSync(join(tmpdir(), 'dmmc-gitee-connect-'))
+  process.env.DSH_HOME = home
+  const creds = fakeCreds()
+  const h = makeCtx(creds)
+  plugin.apply(h.ctx, { config: {} })
+  t.after(() => { GITEE.CONNECT_PROBE_TIMEOUT_MS = prevProbeTimeout; h.dispose(); if (prevHome === undefined) delete process.env.DSH_HOME; else process.env.DSH_HOME = prevHome; rmSync(home, { recursive: true, force: true }) })
+
+  // 默认模式就是 connect，状态接口不暴露内置固定 IP，未填鉴权 Token 时拒绝 begin
+  let r = await call(h.handler(), 'GET', P + '/status')
+  assert.equal(r.json.gitee.authMode, 'connect')
+  assert.equal(r.json.gitee.connectConfigured, true)
+  assert.equal(r.json.gitee.connectUrlSource, 'builtin')
+  assert.equal(r.json.gitee.connectTokenConfigured, false)
+  assert.equal(JSON.stringify(r.json).includes('39.96.114.109'), false, '状态接口不暴露内置固定 IP')
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=gitee')
+  assert.equal(r.status, 400)
+  assert.match(r.json.error, /鉴权 Token/)
+
+  // 自定义中转地址并保存 Token（Token 绝不回显在 /status）
+  const BASE = 'https://connect.test.local'
+  const TOK = 'dmmc_tok_live_123'
+  r = await call(h.handler(), 'PUT', P + '/settings', { giteeConnectUrl: BASE + '/' })
+  assert.equal(r.status, 200, r.text)
+  r = await call(h.handler(), 'PUT', P + '/oauth/gitee/connect-token', { token: TOK })
+  assert.equal(r.status, 200, r.text)
+  r = await call(h.handler(), 'GET', P + '/status')
+  assert.equal(r.json.gitee.connectConfigured, true)
+  assert.equal(r.json.gitee.connectUrlSource, 'settings')
+  assert.equal(r.json.gitee.connectTokenConfigured, true)
+  assert.equal(JSON.stringify(r.json).includes(TOK), false, '状态接口不回显鉴权 Token')
+
+  let healthUp = false
+  let pollDone = false
+  let refreshed = false
+  const m = mockFetch(({ url, headers, json }) => {
+    if (url === BASE + '/healthz') {
+      if (!healthUp) throw new Error('ECONNREFUSED')
+      return { status: 200, body: { ok: true, version: '0.1.0' } }
+    }
+    if (url === BASE + '/api/client/verify') {
+      assert.equal(headers.authorization, 'Bearer ' + TOK)
+      return { status: 200, body: { ok: true, tokenId: 'tok_9', tokenName: 'Office PC', giteeConfigured: true, callbackUrl: BASE + '/oauth/gitee/callback', version: '0.1.0' } }
+    }
+    if (url === BASE + '/oauth/gitee/start') {
+      assert.equal(headers.authorization, 'Bearer ' + TOK)
+      return { status: 200, body: { ok: true, authorizeUrl: BASE + '/oauth/gitee/login?id=abc', pollToken: 'pt-1', expiresIn: 600, interval: 1 } }
+    }
+    if (url === BASE + '/oauth/gitee/poll') {
+      assert.equal(headers.authorization, 'Bearer ' + TOK)
+      if (!pollDone) { pollDone = true; return { status: 200, body: { status: 'ok', access_token: 'gt-old', refresh_token: 'gr-1', expires_in: 1 } } }
+      return { status: 200, body: { status: 'expired' } }
+    }
+    if (url === BASE + '/oauth/gitee/refresh') {
+      assert.equal(headers.authorization, 'Bearer ' + TOK)
+      assert.equal(json.refresh_token, 'gr-1')
+      refreshed = true
+      return { status: 200, body: { access_token: 'gt-renewed', refresh_token: 'gr-2', expires_in: 86400 } }
+    }
+    if (url === GITEE.API_BASE + '/user') {
+      return { status: 200, body: { login: 'sso-user', name: 'SSO User', avatar_url: '' } }
+    }
+    if (url.startsWith(GITEE.API_BASE + '/user/repos')) {
+      assert.equal(headers.authorization, 'token gt-renewed', '临近到期应先经中转服务续期再调 Gitee API')
+      return { status: 200, body: [{ name: 'cfg', full_name: 'sso-user/cfg', private: true, html_url: 'h' }] }
+    }
+    return { status: 404, body: {} }
+  })
+  t.after(() => m.restore())
+
+  // 自动探测：目标不可达 → 返回 reachable:false 与「应用服务器不可连」并写入 status；恢复可达后强制探测变为 true
+  r = await call(h.handler(), 'GET', P + '/oauth/gitee/connect/probe')
+  assert.equal(r.status, 200)
+  assert.deepEqual([r.json.reachable, r.json.error], [false, '应用服务器不可连'])
+  r = await call(h.handler(), 'GET', P + '/status')
+  assert.deepEqual([r.json.gitee.connectReachable, r.json.gitee.connectProbeError], [false, '应用服务器不可连'])
+  healthUp = true
+  r = await call(h.handler(), 'GET', P + '/oauth/gitee/connect/probe?refresh=1')
+  assert.equal(r.status, 200)
+  assert.deepEqual([r.json.reachable, r.json.version, r.json.error], [true, '0.1.0', null])
+
+  // 测试连接
+  r = await call(h.handler(), 'POST', P + '/oauth/gitee/connect/test', {})
+  assert.equal(r.status, 200, r.text)
+  assert.deepEqual([r.json.ok, r.json.tokenName, r.json.giteeConfigured], [true, 'Office PC', true])
+
+  // 发起登录 → 返回中转域名入口地址，不暴露 Gitee client_id / secret
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=gitee')
+  assert.equal(r.status, 200, r.text)
+  assert.equal(r.json.authorizeUrl, BASE + '/oauth/gitee/login?id=abc')
+  assert.equal(r.json.phase, 'pending')
+
+  // resume=1 取回同一个单点登录地址
+  r = await call(h.handler(), 'POST', P + '/oauth/begin?provider=gitee&resume=1')
+  assert.deepEqual([r.json.already, r.json.authorizeUrl], [true, BASE + '/oauth/gitee/login?id=abc'])
+
+  // 等待轮询完成登录
+  const deadline = Date.now() + 4000
+  while (Date.now() < deadline) {
+    r = await call(h.handler(), 'GET', P + '/oauth/status?provider=gitee')
+    if (r.json.authorized) break
+    await new Promise((res) => setTimeout(res, 100))
+  }
+  assert.equal(r.json.authorized, true)
+  assert.equal(r.json.user.login, 'sso-user')
+
+  // 令牌 expires_in=1 秒（已落入提前续期窗口）→ 调仓库列表自动走中转服务 /oauth/gitee/refresh 续期！
+  r = await call(h.handler(), 'GET', P + '/oauth/repos?provider=gitee')
+  assert.equal(r.status, 200, r.text)
+  assert.equal(refreshed, true)
+  assert.deepEqual(r.json.repos.map((x) => x.fullName), ['sso-user/cfg'])
+  const renewedRec = creds.store.get(plugin.__internals.credentialKey('gitee-token')).payload
+  assert.deepEqual([renewedRec.accessToken, renewedRec.refreshToken, renewedRec.authMode, renewedRec.connectUrl],
+    ['gt-renewed', 'gr-2', 'connect', BASE], '续期后保留 authMode 与 connectUrl 供下一次续期')
+
+  // 清除鉴权 Token
+  r = await call(h.handler(), 'POST', P + '/oauth/gitee/connect-token/clear')
+  assert.equal(r.status, 200)
+  r = await call(h.handler(), 'GET', P + '/status')
+  assert.equal(r.json.gitee.connectTokenConfigured, false)
 })

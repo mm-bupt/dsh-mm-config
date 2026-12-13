@@ -1,16 +1,15 @@
 /**
- * dsh-mm-config — 备份文件集（枚举 / 打包 / 解析 / 回写 / 快照）。
+ * dsh-mm-config — 配置文件集（枚举 / 安全快照打包 / 回写计划与执行）。
  *
- * 备份范围 = 配置类文件：
+ * 同步/快照范围 = 配置类文件：
  *  - settings.yaml（宿主设置）
  *  - profiles/<name>/ 下的 cordis.yml / cordis.patch.yml / package.json /
  *    pnpm-lock.yaml / pnpm-workspace.yaml（插件清单与配置，可据 lockfile 重装）
  *  - skills/**（若存在）
- *  - .credentials.yaml（凭据库）—— 默认排除，仅当用户显式开启 includeCredentials
  *
- * 永不进入备份：本插件自己的数据目录（dsh-mm-config/，含快照与镜像仓库）、
- * dsh-mm-sync 的镜像目录、sessions / attachments / cache / node_modules 等
- * 大目录（根本不在 include 清单里，无需排除规则兜底）。
+ * 永不进入同步/快照：.credentials.yaml（凭据库）、本插件自己的数据目录（dsh-mm-config/，
+ * 含安全快照与镜像仓库）、dsh-mm-sync 的镜像目录、sessions / attachments / cache /
+ * node_modules 等大目录（根本不在 include 清单里，无需排除规则兜底）。
  */
 
 'use strict'
@@ -20,7 +19,7 @@ const fsP = require('node:fs/promises')
 const { join, resolve, sep } = require('node:path')
 const { homedir } = require('node:os')
 const crypto = require('node:crypto')
-const { writeZip, readZip } = require('./zip.js')
+const { writeZip } = require('./zip.js')
 
 const PLUGIN_ID = 'dsh-mm-config'
 const MANIFEST_NAME = 'manifest.json'
@@ -35,7 +34,7 @@ const DEFAULT_INCLUDES = [
   'skills/**',
 ]
 
-/** 排除恒生效（extraIncludes 也不能捞回来）——防误打包机密/大目录。 */
+/** 排除恒生效——防误打包机密/大目录。 */
 const DEFAULT_EXCLUDES = [
   '.credentials.yaml',
   'dsh-mm-config/**',
@@ -89,30 +88,14 @@ function staticPrefix(glob) {
   return out.join('/')
 }
 
-function parseLines(text) {
-  return String(text || '')
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s && !s.startsWith('#'))
-}
-
 // ── 文件集枚举 ─────────────────────────────────────────────────────────────
 
 /**
  * @returns {{files: Array<{path, abs, size, mtimeMs, sha1}>, skipped: Array<{path, reason}>}}
  */
-function enumerateFiles(root, options = {}) {
-  const includeCredentials = options.includeCredentials === true
-  const includes = [
-    ...DEFAULT_INCLUDES,
-    ...(includeCredentials ? ['.credentials.yaml'] : []),
-    ...parseLines(options.extraIncludes),
-  ]
-  const excludes = [
-    // includeCredentials 开启时，凭据库条目从恒排除清单里拿掉（用户显式选择）
-    ...DEFAULT_EXCLUDES.filter((x) => x !== '.credentials.yaml' || !includeCredentials),
-    ...parseLines(options.extraExcludes),
-  ]
+function enumerateFiles(root) {
+  const includes = DEFAULT_INCLUDES
+  const excludes = DEFAULT_EXCLUDES
   const includeRes = includes.map(globToRegExp)
   const excludeRes = excludes.map(globToRegExp)
 
@@ -169,13 +152,13 @@ function enumerateFiles(root, options = {}) {
   return { files, skipped }
 }
 
-// ── 打包 / 解析 ────────────────────────────────────────────────────────────
+// ── 清单 / 安全快照打包 ────────────────────────────────────────────────────
 
 function buildManifest(meta) {
   return {
     plugin: PLUGIN_ID,
     version: 1,
-    kind: meta.kind || 'export',           // export | snapshot | repo
+    kind: meta.kind || 'snapshot',         // snapshot | repo
     instanceId: meta.instanceId || null,
     host: meta.host || null,
     createdAt: new Date().toISOString(),
@@ -185,7 +168,7 @@ function buildManifest(meta) {
   }
 }
 
-/** 把文件集打成备份 zip。files 项需含 abs（从磁盘读）或 data。 */
+/** 把文件集打成安全快照 zip。files 项需含 abs（从磁盘读）或 data。 */
 function buildBackupZip(files, meta) {
   const entries = []
   const manifestFiles = []
@@ -218,38 +201,6 @@ function sanitizeRelPath(raw) {
   }
   if (!p) return null
   return p
-}
-
-/**
- * 解析备份 zip → { manifest, files: [{path, data, sha1}] }。
- * 校验：manifest 标识、路径安全、逐文件 sha1。
- */
-function readBackupZip(buf) {
-  const entries = readZip(buf)
-  const manifestEntry = entries.find((e) => e.name === MANIFEST_NAME)
-  if (!manifestEntry) throw new Error('备份包缺少 manifest.json（不是本插件的备份？）')
-  let manifest
-  try { manifest = JSON.parse(manifestEntry.data.toString('utf8')) } catch { throw new Error('manifest.json 损坏') }
-  if (!manifest || manifest.plugin !== PLUGIN_ID) throw new Error('不是 dsh-mm-config 的备份包')
-
-  const declared = new Map()
-  for (const f of Array.isArray(manifest.files) ? manifest.files : []) {
-    const p = sanitizeRelPath(f && f.path)
-    if (p && typeof f.sha1 === 'string') declared.set(p, f)
-  }
-  const files = []
-  for (const e of entries) {
-    if (e.name === MANIFEST_NAME) continue
-    if (!e.name.startsWith('files/')) continue
-    const rel = sanitizeRelPath(e.name.slice('files/'.length))
-    if (!rel) throw new Error(`备份包含非法路径：${JSON.stringify(e.name)}`)
-    const digest = sha1(e.data)
-    const decl = declared.get(rel)
-    if (decl && decl.sha1 && decl.sha1 !== digest) throw new Error(`备份包校验失败：${rel}`)
-    files.push({ path: rel, data: e.data, sha1: digest, size: e.data.length })
-  }
-  files.sort((a, b) => (a.path < b.path ? -1 : 1))
-  return { manifest, files }
 }
 
 // ── 回写计划 / 执行 ────────────────────────────────────────────────────────
@@ -343,20 +294,6 @@ async function pruneSnapshots(keep) {
   return removed
 }
 
-async function readSnapshot(name) {
-  const safe = sanitizeSnapshotName(String(name || '').replace(/\.zip$/i, ''))
-  if (!safe) throw new Error('快照名非法')
-  const file = join(snapshotsDir(), safe + '.zip')
-  const buf = await fsP.readFile(file)
-  return { name: safe + '.zip', buffer: buf, ...readBackupZip(buf) }
-}
-
-async function deleteSnapshot(name) {
-  const safe = sanitizeSnapshotName(String(name || '').replace(/\.zip$/i, ''))
-  if (!safe) throw new Error('快照名非法')
-  await fsP.unlink(join(snapshotsDir(), safe + '.zip'))
-}
-
 module.exports = {
   PLUGIN_ID,
   MANIFEST_NAME,
@@ -370,12 +307,10 @@ module.exports = {
   sha1,
   globToRegExp,
   staticPrefix,
-  parseLines,
   enumerateFiles,
   buildManifest,
   buildBackupZip,
   sanitizeRelPath,
-  readBackupZip,
   sensitiveWarning,
   planApply,
   applyFiles,
@@ -383,6 +318,4 @@ module.exports = {
   snapshotFileName,
   listSnapshots,
   pruneSnapshots,
-  readSnapshot,
-  deleteSnapshot,
 }

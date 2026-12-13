@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "配置管理",
-    "description": "备份、导出、导入并云同步你的 DeepSeek Harness 配置。一键本地快照与 zip 导出/导入，范围是配置类文件（settings.yaml、各 profile 的插件清单与配置、skills 等）。云同步推荐 GitHub / Gitee：GitHub 用设备码授权（内置 OAuth App）；Gitee 用授权码 + 本机回调（内置 Client ID，填一次 Client Secret 即可）；访问令牌自动续期，不必反复登录，登录后按引导选择仓库（默认 dsh-mm-config-repo，不存在可一键创建，默认私有；公开仓库会提醒信息泄露风险）与应用场景（场景 ↔ 分支 main / release/<场景名>，默认 main，可随时切换或新建；切换前若本地配置未同步，需先同步或放弃）。也支持普通 Git 仓库 URL。恢复/导入前一律自动拍安全快照，重启后生效。入口：设置 → 配置管理。停用插件只停止同步，~/.dsh/dsh-mm-config 下的本地快照会保留。",
+    "description": "云同步你的 DeepSeek Harness 配置（settings.yaml、各 profile 的插件清单与配置、skills 等；.credentials.yaml 默认排除）。云同步推荐 GitHub / Gitee：GitHub 用设备码授权（内置 OAuth App）；Gitee 默认走中转单点登录（服务端保管应用凭据，本机仅填鉴权 Token），也可切换为自建应用直连回环；访问令牌自动续期，不必反复登录，登录后按引导选择仓库（默认 dsh-mm-config-repo，不存在可一键创建，默认私有；公开仓库会提醒信息泄露风险）与分支（直接读写仓库真实 Git 分支，默认 main，可随时切换或新建；切换前若本地配置未同步，需先同步或放弃）。每次同步成功都在云端提交上打一个 git 版本标签，方便用 git 查版本。两边都有改动时可用「智能合并」：开一个无工作区的创造模式会话，助手合并本机与云端配置，经你同意后由本插件的工具提交并同步（工具仅在该会话生效）。也支持普通 Git 仓库 URL。恢复/切换前一律自动拍安全快照；profile 组合文件自动热生效，其它文件重启后生效。入口：设置 → 配置管理。",
     "detail": "docs/DETAIL.zh.md"
   }
 }

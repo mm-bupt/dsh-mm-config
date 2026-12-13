@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
 const F = require('../src/files.js')
+const { readZip } = require('../src/zip.js')
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'dmmc-'))
@@ -30,7 +31,7 @@ function fixture() {
 test('默认范围：配置类文件在内，大目录/凭据/自身数据在外', () => {
   const root = fixture()
   try {
-    const { files } = F.enumerateFiles(root, {})
+    const { files } = F.enumerateFiles(root)
     const paths = files.map((f) => f.path)
     assert.ok(paths.includes('settings.yaml'))
     assert.ok(paths.includes('profiles/desktop/cordis.patch.yml'))
@@ -44,46 +45,39 @@ test('默认范围：配置类文件在内，大目录/凭据/自身数据在外
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
-test('includeCredentials 开启后凭据库进入范围；extra 规则生效', () => {
-  const root = fixture()
-  try {
-    const withCred = F.enumerateFiles(root, { includeCredentials: true })
-    assert.ok(withCred.files.some((f) => f.path === '.credentials.yaml'))
-    const excluded = F.enumerateFiles(root, { extraExcludes: 'skills/**' })
-    assert.ok(!excluded.files.some((f) => f.path.startsWith('skills/')))
-    const included = F.enumerateFiles(root, { extraIncludes: 'sessions/**' })
-    assert.ok(included.files.some((f) => f.path.startsWith('sessions/')))
-  } finally { rmSync(root, { recursive: true, force: true }) }
-})
-
-test('备份包往返：manifest + 逐文件 sha1 校验 + plan/apply', async () => {
+test('安全快照打包与回写计划：buildBackupZip 含 manifest 与文件 + planApply / applyFiles', async () => {
   const root = fixture()
   const target = mkdtempSync(join(tmpdir(), 'dmmc-restore-'))
   try {
-    const { files } = F.enumerateFiles(root, {})
-    const { buffer, manifest } = F.buildBackupZip(files, { kind: 'export', instanceId: 'home-test1234' })
+    const { files } = F.enumerateFiles(root)
+    const { buffer, manifest } = F.buildBackupZip(files, { kind: 'snapshot', instanceId: 'home-test1234' })
     assert.equal(manifest.plugin, 'dsh-mm-config')
+    assert.equal(manifest.kind, 'snapshot')
     assert.equal(manifest.files.length, files.length)
 
-    const parsed = F.readBackupZip(buffer)
-    assert.equal(parsed.manifest.instanceId, 'home-test1234')
-    assert.equal(parsed.files.length, files.length)
+    const entries = readZip(buffer)
+    const parsedManifest = JSON.parse(entries.find((e) => e.name === 'manifest.json').data.toString('utf8'))
+    assert.equal(parsedManifest.instanceId, 'home-test1234')
+    const unpacked = entries
+      .filter((e) => e.name.startsWith('files/'))
+      .map((e) => ({ path: e.name.slice('files/'.length), data: e.data, sha1: F.sha1(e.data), size: e.data.length }))
+    assert.equal(unpacked.length, files.length)
 
-    const plan1 = F.planApply(target, parsed.files)
+    const plan1 = F.planApply(target, unpacked)
     assert.ok(plan1.every((p) => p.action === 'new'))
-    const written = await F.applyFiles(target, parsed.files, plan1)
+    const written = await F.applyFiles(target, unpacked, plan1)
     assert.equal(written.length, files.length)
     assert.equal(readFileSync(join(target, 'settings.yaml'), 'utf8'), 'theme: dark\n')
 
     // 再来一次：全部 same，不写
-    const plan2 = F.planApply(target, parsed.files)
+    const plan2 = F.planApply(target, unpacked)
     assert.ok(plan2.every((p) => p.action === 'same'))
-    const written2 = await F.applyFiles(target, parsed.files, plan2)
+    const written2 = await F.applyFiles(target, unpacked, plan2)
     assert.equal(written2.length, 0)
 
     // 改一个本地文件 → overwrite，且 settings.yaml 带敏感提示
     writeFileSync(join(target, 'settings.yaml'), 'theme: light\n')
-    const plan3 = F.planApply(target, parsed.files)
+    const plan3 = F.planApply(target, unpacked)
     const s = plan3.find((p) => p.path === 'settings.yaml')
     assert.equal(s.action, 'overwrite')
     assert.ok(s.warn)
